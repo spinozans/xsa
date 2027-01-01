@@ -94,7 +94,8 @@ checks, never extra passes inside an ordinary build.
 Items 1–4 run as one command on both artifact paths, with dial-invariance
 pinned and the ordered-record seam (position, LCP, predecessor) feeding thin
 serializers. Measured current-binary builds: 100 MB / 1 GB / 10 GB with
-exact logical pins; the 1 GB / 10 GB pin checks complete independently of the
-in-progress 100 GB validation. The remaining scale target is Pile-class
+exact logical pins; those 1 GB / 10 GB pin checks completed independently
+of the 100 GB validation, which is complete: exact logical pin `8d2860f4…`,
+wall 16,182 s (4 h 29 m 42 s). The remaining scale target is Pile-class
 (~1 TB) input, which is gated on the measured ladder and the open items in
 [PERFORMANCE.md](PERFORMANCE.md) — a target, never a launch instruction.
