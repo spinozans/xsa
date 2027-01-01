@@ -1,0 +1,14 @@
+[package]
+name = "agc2flat"
+version = "0.1.0"
+edition = "2021"
+description = "Stream an AGC genome collection to flat text + name-space sidecar for suffixient-array (s-χ-GC) indexing"
+license = "MIT"
+
+[dependencies]
+# Vendored from ekg/ragc @ 40e5cad11cab7d4df07a72d6b16d68c2d60b0742, the pinned
+# rev of the AGC-adapter Rust closure (vendor/agc-cargo.tar.xz). The extracted
+# source keeps every build and the package offline/self-contained; the pinned
+# identity is recorded in vendor/agc-cargo-config.toml and rust-linux-packages.json.
+ragc-core = { path = "../vendor/ragc-core" }
+anyhow = "1"
