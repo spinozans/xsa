@@ -12,12 +12,15 @@ for both a tiny synthetic XPM1 pair and the accepted A3 XSEP map. It also checks
 prefix `direct_binding` fields, token-view prefix query/span parity,
 mutation/truncation refusals and the named limit/coverage/tier1-extent
 refusals. No accepted asset is modified; raw copies live only under the
-temporary test directory.
+temporary test directory. Accepted assets are env-driven
+(XSA_TEST_A3_MANIFEST / XSA_TEST_TOKENIZER / XSA_TEST_TOKENIZER_CONFIG);
+without them the script skips.
 """
 from __future__ import annotations
 
 import hashlib
 import json
+import os
 import struct
 import subprocess as sp
 import sys
@@ -26,12 +29,16 @@ from pathlib import Path
 
 xsa = Path(sys.argv[1]).resolve()
 
-A3_MANIFEST = Path(
-    "/mnt/nvme2n1/erikg/emend/natural-lora-v1/wave0/byte_native_dev1/"
-    "tokenizer_sidecar_a3/manifest.json")
-TOKENIZER = Path("/mnt/nvme2n1/erikg/emend/olmicro/models/275m/tokenizer.json")
-TOKENIZER_CONFIG = Path(
-    "/mnt/nvme2n1/erikg/emend/olmicro/models/275m/tokenizer_config.json")
+
+def _asset(env: str):
+    """Accepted-asset location from the environment; None when unset."""
+    value = os.environ.get(env)
+    return Path(value) if value else None
+
+
+A3_MANIFEST = _asset("XSA_TEST_A3_MANIFEST")
+TOKENIZER = _asset("XSA_TEST_TOKENIZER")
+TOKENIZER_CONFIG = _asset("XSA_TEST_TOKENIZER_CONFIG")
 SAFE_KEYS = ("query_us_cold", "query_us_warm")
 
 
@@ -376,7 +383,8 @@ def a3_prefix_case(td: Path, a3m: dict) -> None:
 
 
 def main() -> int:
-    if not (A3_MANIFEST.exists() and TOKENIZER.exists() and TOKENIZER_CONFIG.exists()):
+    if not all(p is not None and p.exists()
+               for p in (A3_MANIFEST, TOKENIZER, TOKENIZER_CONFIG)):
         print("SKIP: accepted A3/tokenizer assets not present")
         return 0
     a3m = json.loads(A3_MANIFEST.read_text())

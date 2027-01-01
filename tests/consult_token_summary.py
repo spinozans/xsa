@@ -4,13 +4,19 @@ Usage: consult_token_summary.py [XSA] [A3_XSTK3]
 
 Runs against a fresh A3 XSTK3 container: virtual SEP 100278 stays in exact
 summaries, TERM 100279 is retired/never emitted, and the A3 content/document
-table gives exact semantic parity with the old XSTK2 answers.
+table gives exact semantic parity with the old XSTK2 answers. The container
+comes from argv[2] or CONSULT_TOKEN_IDX (without either the script skips);
+scratch lives under CONSULT_TOKEN_SUMMARY_DIR or a fresh temporary directory;
+optional extra contexts come from CONSULT_TOKEN_PATTERNS (one pattern per
+line, whitespace-separated token IDs).
 """
-import json,os,struct,subprocess,sys
+import json,os,struct,subprocess,sys,tempfile
 from pathlib import Path
 XSA=sys.argv[1] if len(sys.argv)>1 else str(Path(__file__).resolve().parents[1]/'target/release/xsa')
-IDX=sys.argv[2] if len(sys.argv)>2 else '/mnt/nvme2n1/erikg/w11-main-validate/a3/a3.xstk3'
-DIR=os.environ.get('CONSULT_TOKEN_SUMMARY_DIR','/mnt/nvme2n1/erikg/w131-consult-test/summary')
+IDX=sys.argv[2] if len(sys.argv)>2 else os.environ.get('CONSULT_TOKEN_IDX')
+DIR=os.environ.get('CONSULT_TOKEN_SUMMARY_DIR') or tempfile.mkdtemp(prefix='consult-token-summary-')
+if IDX is None or not os.path.exists(IDX):
+    print('SKIP: no A3 XSTK3 container (pass it as argv[2] or set CONSULT_TOKEN_IDX)'); sys.exit(0)
 os.makedirs(DIR,exist_ok=True)
 SEP=100278; TERM=100279
 LN2_Q48=195103586505167
@@ -88,8 +94,10 @@ def run(cmd):
     return r
 
 # A3 canonical patterns + extra wide/SEP controls for batch parity (top_k 0,8,64)
-pats_path='/home/erikg/sxgc/gates/receipts/architecture-b/token-space-index/100gb-preflight-oracle-plan-w127/predeclared_100gb_patterns.ids'
-pats=[[int(x) for x in ln.split()] for ln in open(pats_path) if ln.strip()]
+# Optional predeclared-patterns file (one whitespace-separated token-ID
+# pattern per line); env-driven, absent is fine.
+pats_path=os.environ.get('CONSULT_TOKEN_PATTERNS')
+pats=[[int(x) for x in ln.split()] for ln in open(pats_path) if ln.strip()] if pats_path else []
 # pick canonical patterns with on-corpus support? just test many contexts via token-view support; use first 30 plus wide controls
 # Build windows using prefix=context, tokens=[SEP] so each row's context is that pattern and position is SEP (always predicts doc-end or absent)
 # Choose contexts with support: find counts for tokens 1..30 on A3 quickly via token-view? cheaper use known A3 supports from token-view file; for parity any context works incl OFF.

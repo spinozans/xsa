@@ -7,11 +7,15 @@ Exercises the accepted A3 Tier-1 manifest against the frozen canonical oracle
 vectors and accepted A3 report, the framing probe (token 218 = raw 0x1E), all
 four operations (next-token/count/query/branch), and fail-closed refusals.
 A10 full startup is run only when XSA_TEST_A10=1 (it validates the 10 GB
-sidecar/container). No accepted asset is modified.
+sidecar/container). No accepted asset is modified. Accepted assets are
+env-driven (XSA_TEST_A3_MANIFEST / XSA_TEST_A10_MANIFEST /
+XSA_TEST_CANONICAL_VECTORS / XSA_TEST_A3_REPORT / XSA_TEST_A3_FRAMING_PROBE);
+without them the script skips.
 """
 from __future__ import annotations
 
 import json
+import os
 import subprocess as sp
 import sys
 import tempfile
@@ -19,20 +23,18 @@ from pathlib import Path
 
 xsa = Path(sys.argv[1]).resolve()
 
-A3_MANIFEST = Path(
-    "/mnt/nvme2n1/erikg/emend/natural-lora-v1/wave0/byte_native_dev1/"
-    "tokenizer_sidecar_a3/manifest.json")
-A10_MANIFEST = Path(
-    "/mnt/nvme2n1/erikg/emend/natural-lora-v1/wave0/byte_native_dev1/"
-    "tokenizer_sidecar_a10/manifest.json")
-CANONICAL = Path(
-    "/home/erikg/emender/docs/paper/architecture_b/"
-    "canonical_oracle_vectors_v1.json")
-REPORT = Path(
-    "/mnt/nvme2n1/erikg/emend/natural-lora-v1/wave0/byte_native_dev1/"
-    "tier2_query_eval/tier2_query_eval_report.json")
-FRAMING_PROBE = Path(__file__).resolve().parent.parent.parent / (
-    "gates/receipts/architecture-b/a3_framing_probe_v1.json")
+
+def _asset(env: str):
+    """Accepted-asset location from the environment; None when unset."""
+    value = os.environ.get(env)
+    return Path(value) if value else None
+
+
+A3_MANIFEST = _asset("XSA_TEST_A3_MANIFEST")
+A10_MANIFEST = _asset("XSA_TEST_A10_MANIFEST")
+CANONICAL = _asset("XSA_TEST_CANONICAL_VECTORS")
+REPORT = _asset("XSA_TEST_A3_REPORT")
+FRAMING_PROBE = _asset("XSA_TEST_A3_FRAMING_PROBE")
 
 # Stable versioned `--op next-token` JSONL schema
 # (sxgc-arch-b-token-view-next-token-schema-v1). One object per input pattern,
@@ -92,7 +94,8 @@ def check_record(rec, expected, pattern, label):
 
 
 def main():
-    if not (A3_MANIFEST.exists() and CANONICAL.exists() and REPORT.exists()):
+    if not all(p is not None and p.exists()
+               for p in (A3_MANIFEST, CANONICAL, REPORT, FRAMING_PROBE)):
         print("SKIP: accepted A3 assets not present")
         return 0
     a3m = json.loads(A3_MANIFEST.read_text())
@@ -274,7 +277,7 @@ def main():
             assert o["next_symbol"] in (
                 {int(k) for k in e["histogram"]}), o
 
-        if A10_MANIFEST.exists():
+        if A10_MANIFEST is not None and A10_MANIFEST.exists():
             # Temp copy with stale container hash must refuse by name.
             stale = json.loads(A3_MANIFEST.read_text())
             stale["container"]["sha256"] = "0" * 64
@@ -285,7 +288,9 @@ def main():
                      "--patterns", str(pf1), "--op", "next-token"])
             assert r.returncode != 0 and "sha256 mismatch" in r.stderr, r.stderr[-500:]
 
-    if __import__("os").environ.get("XSA_TEST_A10") == "1":
+    if os.environ.get("XSA_TEST_A10") == "1":
+        assert A10_MANIFEST is not None and A10_MANIFEST.exists(), \
+            "XSA_TEST_A10=1 requires XSA_TEST_A10_MANIFEST"
         a10m = json.loads(A10_MANIFEST.read_text())
         a10_container = a10m["container"]["path"]
         with tempfile.TemporaryDirectory() as td:

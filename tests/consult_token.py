@@ -2,16 +2,22 @@
 """Token consult batch + online XTQC1 parity test on a fresh A3 XSTK3 fixture.
 Usage: consult_token.py [XSA] [A3_XSTK3]
 
+The A3 XSTK3 container comes from argv[2] or CONSULT_TOKEN_IDX (without
+either the script skips); scratch lives under CONSULT_TOKEN_TEST_DIR or a
+fresh temporary directory.
+
 XSTK3 stores no SEP/TERM symbols: virtual SEP 100278 is synthesized from the
 DocumentTable and TERM 100279 is retired (the XTQC1 HELLO terminator slot is a
 frozen marker only; stored separator/terminator counts derive zero). Semantic
 parity is against the same A3 content/document table.
 """
-import json,os,struct,subprocess,sys
+import json,os,struct,subprocess,sys,tempfile
 from pathlib import Path
 XSA=sys.argv[1] if len(sys.argv)>1 else str(Path(__file__).resolve().parents[1]/'target/release/xsa')
-IDX=sys.argv[2] if len(sys.argv)>2 else '/mnt/nvme2n1/erikg/w11-main-validate/a3/a3.xstk3'
-DIR=os.environ.get('CONSULT_TOKEN_TEST_DIR','/mnt/nvme2n1/erikg/w131-consult-test')
+IDX=sys.argv[2] if len(sys.argv)>2 else os.environ.get('CONSULT_TOKEN_IDX')
+DIR=os.environ.get('CONSULT_TOKEN_TEST_DIR') or tempfile.mkdtemp(prefix='consult-token-test-')
+if IDX is None or not os.path.exists(IDX):
+    print('SKIP: no A3 XSTK3 container (pass it as argv[2] or set CONSULT_TOKEN_IDX)'); sys.exit(0)
 os.makedirs(DIR,exist_ok=True)
 SEP=100278; TERM=100279
 def run(cmd):

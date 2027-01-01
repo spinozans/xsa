@@ -80,10 +80,10 @@ build.**
   records every omitted path (unused test fixtures, old binding copies, unbuilt
   payloads); a size-regression check holds the source payload to the registry's
   10 MB default limit.
-- The mirrors under `runtime/` are refreshed from the first-party sources by
-  `tools/package_xsa_sources.py` in the **source repository** (see
-  [PROVENANCE.md](PROVENANCE.md)); this extracted repository ships the
-  mirrored state as it was at the extraction commit.
+- The mirrors under `runtime/` ship the first-party sources frozen as
+  packaged at the extraction commit (they are refreshed in the **source
+  repository** by its packaging tool; see [PROVENANCE.md](PROVENANCE.md));
+  no build step in this repository mutates them.
 
 ### Stage cache and identity
 
@@ -143,17 +143,23 @@ python3 tests/build_pfp_resume.py target/release/xsa
 python3 tests/token_prefix_limit.py target/release/xsa   # token-build bounded-window guard
 ```
 
-Further token/consult gates in the same directory include `token_index.py`,
-`token_view.py`, `consult_token.py` and `consult_token_summary.py`; the W14–W17
-receipt records `pfp_byte_chain` / `build_pfp` / `build_pfp_resume` /
-`token_prefix_limit` as passing against the current binary.
+The token/consult gates (`token_prefix_limit.py`, `token_view.py`,
+`consult_token.py`, `consult_token_summary.py`) and the
+W78B fixture generator `w78b_tokenizer_fixtures.py` run against accepted
+A3/tokenizer assets whose locations come from `XSA_TEST_*` environment
+variables (for example `XSA_TEST_A3_MANIFEST`, `XSA_TEST_TOKENIZER`,
+`XSA_TEST_TOKENIZER_CONFIG`, `XSA_TEST_CANONICAL_VECTORS`,
+`XSA_TEST_A3_REPORT`, `XSA_TEST_A3_T2_MANIFEST`,
+`XSA_TEST_A3_FRAMING_PROBE`, `CONSULT_TOKEN_IDX`); the consult scripts also
+accept the A3 XSTK3 container as `argv[2]`. Without those assets the gates
+print `SKIP` and exit 0; the fixture generator instead refuses with an
+explicit argument error — no hardcoded sandbox path exists.
 
 Installation-level qualification (relocated binary, fresh `HOME`, no XSA
 environment, end-to-end publication, source audit, damaged-stage rejection,
-manifest reblessing rejection, developer override) is run by
-`bit6/test_cargo_install.py` in the **source repository** (see
-[PROVENANCE.md](PROVENANCE.md)) against an extracted or package-built
-binary.
+manifest reblessing rejection, developer override) was performed against
+the extracted binary in the source repository before this extraction; its
+gate records remain there (see [PROVENANCE.md](PROVENANCE.md)).
 
 ### Optional qualification verifiers
 

@@ -91,6 +91,20 @@ fn source_tree_digest(root: &Path) -> Result<String> {
     Ok(format!("{:x}", tree.finalize()))
 }
 
+// Resolve the package root inside a checkout worktree. The package sources
+// sit at the checkout root in this repository and under `xsa/` in the
+// source-repository layout; `build_tools.py` marks the package root in both.
+// A worktree without package sources is not xsa and has nothing to verify.
+fn package_root(root: &Path) -> Option<PathBuf> {
+    if root.join("build_tools.py").is_file() {
+        Some(root.to_path_buf())
+    } else if root.join("xsa").join("build_tools.py").is_file() {
+        Some(root.join("xsa"))
+    } else {
+        None
+    }
+}
+
 pub struct Launch {
     lines: Vec<String>,
 }
@@ -127,8 +141,8 @@ impl Launch {
         // nearest worktree boundary; an unrelated or nested repo is not xsa.
         let cwd = env::current_dir()?;
         if let Some(root) = cwd.ancestors().find(|p| p.join(".git").exists()) {
-            if root.join("TAPE_VISION.md").is_file() || root.join("xsa/build_tools.py").is_file() {
-                let current = source_tree_digest(&root.join("xsa"))
+            if let Some(package) = package_root(root) {
+                let current = source_tree_digest(&package)
                     .context("cannot verify checkout source_sha256")?;
                 let embedded = v["source_sha256"].as_str().unwrap();
                 if current != embedded {
@@ -146,6 +160,30 @@ impl Launch {
             }
         }
         Ok(Self { lines })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn package_root_resolves_both_checkout_layouts() {
+        let td = tempfile::tempdir().unwrap();
+        let root = td.path();
+        // Standalone layout: the package sits at the checkout root.
+        std::fs::write(root.join("build_tools.py"), "").unwrap();
+        assert_eq!(package_root(root), Some(root.to_path_buf()));
+        // Source-repository layout: the package sits under `xsa/`.
+        let nested = root.join("xsa");
+        std::fs::create_dir(&nested).unwrap();
+        std::fs::write(nested.join("build_tools.py"), "").unwrap();
+        std::fs::remove_file(root.join("build_tools.py")).unwrap();
+        assert_eq!(package_root(root), Some(nested));
+        // A worktree without package sources is not xsa: nothing to verify.
+        let bare = tempfile::tempdir().unwrap();
+        std::fs::write(bare.path().join("README"), "").unwrap();
+        assert_eq!(package_root(bare.path()), None);
     }
 }
 

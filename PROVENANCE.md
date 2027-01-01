@@ -21,7 +21,7 @@ This repository is the standalone extraction of the XSA product from `sxgc`.
 Its initial commit on `main` is the extraction commit; the working tree was
 populated from the candidate commit as follows:
 
-- `src/`, `runtime/`, `vendor/`, `pfp/`, `tests/`, `build.rs`,
+- `src/`, `runtime/`, `vendor/`, `tests/`, `build.rs`,
   `build_tools.py`, `Cargo.toml`, `Cargo.lock` and `LICENSE` were copied from
   `xsa/` at `addd1131` (the package root is this repository's root).
 - The `agc2flat` dependency was copied to `agc2flat/` (sources, tests and
@@ -47,10 +47,14 @@ populated from the candidate commit as follows:
   repository's binary at extraction time.
 - The source repository's research materials — gates, receipts, wave memos
   and history documents — are deliberately **not** reproduced here; they
-  remain unchanged and read-only in `sxgc`. Some research replay scripts
-  under `tests/` and `pfp/tests/` reference those receipts by their
-  source-repository paths; they are kept for provenance and only run against
-  a source-repository checkout.
+  remain unchanged and read-only in `sxgc`. The research replay/study
+  scripts and historical receipts that the copied `tests/` tree carried,
+  and the research-only `pfp/` Rust crate (the AMENDMENT R tape-reader
+  producer — a standalone oracle binary that the product build never
+  references), were removed in the cleanup commit: this repository keeps
+  only the self-contained functional tests its documentation names, plus
+  the fixtures they and the cargo test suite require. The removed materials
+  remain in the source repository for provenance.
 
 At the extraction the 100 GB token validation had completed: exact logical
 pin `8d2860f4…`, wall 16,182 s (the 1 GB / 10 GB exact pins had already been

@@ -5,7 +5,7 @@ edition = "2021"
 description = "Suffix-array-family indexes over alphabets of any type (raw bytes, tokenizer vocabularies, integer alphabets) built with the PFP recursive lift."
 license = "MIT"
 build = "build.rs"
-include = ["src/**", "runtime/**", "vendor/**", "agc2flat/**", "pfp/**",
+include = ["src/**", "runtime/**", "vendor/**", "agc2flat/**",
     "build.rs", "build_tools.py", "Cargo.toml", "Cargo.lock",
     "LICENSE", "README.md", "ARCHITECTURE.md", "BUILDING.md", "FORMATS.md",
     "PERFORMANCE.md", "TAPE_VISION.md", "MACHINE_LAW.md", "PROVENANCE.md",
@@ -37,7 +37,9 @@ tokenizers = { version = "=0.22.2", default-features = false, features = ["onig"
 sha2 = "0.10"
 
 [workspace]
-# The full self-contained workspace: the pfp member and the agc2flat
-# dependency both ship inside this package, so `cargo package` carries them
-# and a build from the extracted crate needs nothing outside it.
-members = ["pfp", "agc2flat"]
+# The agc2flat dependency ships inside this repository (a path member of
+# this workspace), so a checkout, a clone or a `git archive` source tarball
+# builds fully self-contained and offline. `cargo package`/`publish` still
+# cannot carry it: cargo rewrites path dependencies to registry requirements
+# and excludes nested package directories from the tarball (see BUILDING.md).
+members = ["agc2flat"]

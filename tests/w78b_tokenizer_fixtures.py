@@ -9,23 +9,24 @@ ByteLevel vocabulary, document token boundaries, and the SEP/TERM virtual
 sequence digest for each content case, plus invalid UTF-8 and tokenizer/config
 binding refusal cases.  Note: the SEP/TERM sequence digest is the historical
 Tier-1 boundary bookkeeping digest, not the XSTK3 stored tape (XSTK3 stores no
-SEP/TERM symbols; see `docs/xstk3-token-virtual-end-format.md`).
+SEP/TERM symbols; see `FORMATS.md`).
 
-Usage:
-  /home/erikg/emender/.venv/bin/python xsa/tests/w78b_tokenizer_fixtures.py
+Usage (the pinned official `tokenizers` 0.22.2 Python binding is required):
+  python3 tests/w78b_tokenizer_fixtures.py \
+      --tokenizer TOKENIZER_JSON --tokenizer-config TOKENIZER_CONFIG_JSON
+Both default to XSA_TEST_TOKENIZER / XSA_TEST_TOKENIZER_CONFIG when set.
 """
 from __future__ import annotations
 
 import argparse
 import hashlib
 import json
+import os
 import struct
 from pathlib import Path
 
-TOKENIZER_JSON = Path(
-    "/mnt/nvme2n1/erikg/emend/olmicro/models/275m/tokenizer.json")
-TOKENIZER_CONFIG = Path(
-    "/mnt/nvme2n1/erikg/emend/olmicro/models/275m/tokenizer_config.json")
+TOKENIZER_JSON = os.environ.get("XSA_TEST_TOKENIZER")
+TOKENIZER_CONFIG = os.environ.get("XSA_TEST_TOKENIZER_CONFIG")
 EXPECTED_TOKENIZER_SHA = (
     "18e309ad7f9c60037eaf26aca401a96128187cad2bdfa01a508dca7526bf6300")
 EXPECTED_CONFIG_SHA = (
@@ -338,14 +339,18 @@ def build_fixture(tok) -> dict:
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--tokenizer", default=str(TOKENIZER_JSON))
-    ap.add_argument("--tokenizer-config", default=str(TOKENIZER_CONFIG))
+    ap.add_argument("--tokenizer", default=TOKENIZER_JSON)
+    ap.add_argument("--tokenizer-config", default=TOKENIZER_CONFIG)
     ap.add_argument(
         "--out",
         default=str(Path(__file__).resolve().parent / "fixtures"
                     / "w78b_tokenizer_edge_fixtures_v1.json"),
     )
     args = ap.parse_args()
+
+    if not args.tokenizer or not args.tokenizer_config:
+        ap.error("--tokenizer/--tokenizer-config are required "
+                 "(or set XSA_TEST_TOKENIZER / XSA_TEST_TOKENIZER_CONFIG)")
 
     import tokenizers
     from tokenizers import Tokenizer
