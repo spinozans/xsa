@@ -13,11 +13,12 @@ use crate::bounded::{DocsSpoolWriter, PackedTape, PackedTapeWriter, S1ParallelPl
 use crate::docstarts::{DocStarts, M15};
 use crate::qlite::Reader;
 use crate::symbol_expansion::{
-    build_generic_global_index, packed_tape_sequence_sha256, write_q_ids_from_packed_with_term,
-    SymbolTape, TOKEN_VIRTUAL_END_ALPHABET,
+    build_generic_global_index, packed_tape_sequence_sha256,
+    write_q_ids_from_packed_with_term_workers, SymbolTape, TOKEN_VIRTUAL_END_ALPHABET,
 };
 use crate::symbol_boundary::{
-    encode_token_virtual_end_content, token_virtual_end_tape_from_spool, TOKEN_VIRTUAL_END_CODE,
+    encode_token_virtual_end_content, token_virtual_end_tape_from_spool_with_workers,
+    TOKEN_VIRTUAL_END_CODE,
 };
 use crate::tier1::Tier1;
 use crate::token_tokenizer::{
@@ -38,6 +39,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64 as S1AtomicU64, Ordering as S1Ordering};
 use std::sync::{Condvar, Mutex};
 use std::time::Instant;
 
@@ -550,8 +552,9 @@ fn s1_parallel_plan(docs_map: &DirectDocsMap, threads: usize) -> Result<S1Parall
     crate::bounded::plan_s1_parallel(max_doc_bytes, total_bytes, threads as u64)
 }
 
-/// Observed S1 parallel front-end bounds (bounded-window evidence).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// Observed S1 parallel front-end bounds (bounded-window evidence) plus
+/// execution-only wait/tokenize/emitter subpass timings.
+#[derive(Clone, Debug, Default, PartialEq)]
 struct S1FrontEndStats {
     lanes: usize,
     emitted_docs: u64,
@@ -560,6 +563,11 @@ struct S1FrontEndStats {
     max_buffered_docs: u64,
     max_buffered_bytes: u64,
     max_in_flight_doc_bytes: u64,
+    front_wall_ms: f64,
+    worker_tokenize_ms: f64,
+    worker_read_ms: f64,
+    emitter_wait_ms: f64,
+    emitter_emit_ms: f64,
 }
 
 /// Shared state of the bounded S1 front-end window.
@@ -583,6 +591,9 @@ struct S1FrontEndState {
     /// Lane construction failure (no document ordinal).
     fatal: Option<anyhow::Error>,
     cancelled: bool,
+    /// Number of worker lanes currently blocked on `work_cv`; used to bound
+    /// chain wakeups (`notify_one`) instead of a thundering `notify_all`.
+    waiting_workers: usize,
     stats: S1FrontEndStats,
 }
 
@@ -600,6 +611,7 @@ impl Default for S1FrontEndState {
             error: None,
             fatal: None,
             cancelled: false,
+            waiting_workers: 0,
             stats: S1FrontEndStats::default(),
         }
     }
@@ -614,6 +626,10 @@ impl Default for S1FrontEndState {
 /// results are bounded by the window; in-flight document transients are bounded
 /// by the per-lane charge already checked against `S1_RSS_CREDIT`.  The first
 /// failing document by ordinal is the deterministic refusal returned.
+///
+/// Wakeups are bounded chain `notify_one`s (one per newly dispatchable
+/// document); `notify_all` is used only for cancellation.  The ordered emitter
+/// and deterministic refusal semantics are unchanged.
 fn tokenize_documents_ordered<L, M, T, E>(
     plan: &S1ParallelPlan,
     raw_file: &File,
@@ -631,6 +647,11 @@ where
     let n_docs = docs_map.doc_count;
     let lanes = plan.lanes.max(1) as usize;
     let doc_len = |d: u64| docs_map.content_end[d as usize] - docs_map.content_start[d as usize];
+    let t_front = Instant::now();
+    let worker_tokenize_ns = S1AtomicU64::new(0);
+    let worker_read_ns = S1AtomicU64::new(0);
+    let emitter_wait_ns = S1AtomicU64::new(0);
+    let emitter_emit_ns = S1AtomicU64::new(0);
     let state = Mutex::new(S1FrontEndState::default());
     let work_cv = Condvar::new();
     let result_cv = Condvar::new();
@@ -645,7 +666,8 @@ where
                         if st.fatal.is_none() {
                             st.fatal = Some(e);
                         }
-                        result_cv.notify_all();
+                        st.cancelled = true;
+                        result_cv.notify_one();
                         work_cv.notify_all();
                         return;
                     }
@@ -675,21 +697,48 @@ where
                                 st.in_flight_doc_bytes += key.0;
                                 st.stats.max_in_flight_doc_bytes =
                                     st.stats.max_in_flight_doc_bytes.max(st.in_flight_doc_bytes);
+                                // Chain one waiting lane when another candidate
+                                // still fits; never a broadcast.
+                                let budget_after = plan
+                                    .in_flight_doc_budget_bytes
+                                    .saturating_sub(st.in_flight_doc_bytes);
+                                if st.waiting_workers > 0
+                                    && st
+                                        .candidates
+                                        .range(..=(budget_after, u64::MAX))
+                                        .next_back()
+                                        .is_some()
+                                {
+                                    work_cv.notify_one();
+                                }
                                 break key.1;
                             }
                             if st.next_admit >= n_docs && st.window_docs == 0 {
                                 return;
                             }
+                            st.waiting_workers += 1;
                             st = work_cv.wait(st).unwrap();
+                            st.waiting_workers -= 1;
                         }
                     };
-                    let res = read_raw_doc_into(
+                    let t_read = Instant::now();
+                    let read_res = read_raw_doc_into(
                         raw_file,
                         docs_map.content_start[doc_id as usize],
                         docs_map.content_end[doc_id as usize],
                         &mut buf,
-                    )
-                    .and_then(|()| tokenize(&lane, &buf));
+                    );
+                    worker_read_ns.fetch_add(t_read.elapsed().as_nanos() as u64, S1Ordering::Relaxed);
+                    let res = match read_res {
+                        Ok(()) => {
+                            let t_tok = Instant::now();
+                            let r = tokenize(&lane, &buf);
+                            worker_tokenize_ns
+                                .fetch_add(t_tok.elapsed().as_nanos() as u64, S1Ordering::Relaxed);
+                            r
+                        }
+                        Err(e) => Err(e),
+                    };
                     let mut st = state.lock().unwrap();
                     if st.cancelled {
                         return;
@@ -728,8 +777,18 @@ where
                             }
                         }
                     }
-                    work_cv.notify_all();
-                    result_cv.notify_all();
+                    let budget_left = plan
+                        .in_flight_doc_budget_bytes
+                        .saturating_sub(st.in_flight_doc_bytes);
+                    let can_dispatch = st
+                        .candidates
+                        .range(..=(budget_left, u64::MAX))
+                        .next_back()
+                        .is_some();
+                    result_cv.notify_one();
+                    if st.waiting_workers > 0 && can_dispatch {
+                        work_cv.notify_one();
+                    }
                 }
             });
         }
@@ -740,6 +799,7 @@ where
             let (doc_id, ids) = {
                 let mut st = state.lock().unwrap();
                 if st.error.is_none() && st.fatal.is_none() {
+                    let mut admitted = false;
                     while st.next_admit < n_docs && st.window_docs < plan.window_docs {
                         let len = doc_len(st.next_admit);
                         if st.window_docs > 0 && st.window_bytes + len > plan.window_bytes {
@@ -750,10 +810,23 @@ where
                         st.window_bytes += len;
                         st.window_docs += 1;
                         st.next_admit += 1;
+                        admitted = true;
                         st.stats.max_window_bytes = st.stats.max_window_bytes.max(st.window_bytes);
                         st.stats.max_window_docs = st.stats.max_window_docs.max(st.window_docs);
                     }
-                    work_cv.notify_all();
+                    if admitted && st.waiting_workers > 0 {
+                        let budget_left = plan
+                            .in_flight_doc_budget_bytes
+                            .saturating_sub(st.in_flight_doc_bytes);
+                        if st
+                            .candidates
+                            .range(..=(budget_left, u64::MAX))
+                            .next_back()
+                            .is_some()
+                        {
+                            work_cv.notify_one();
+                        }
+                    }
                 }
                 loop {
                     if let Some(e) = st.fatal.take() {
@@ -782,10 +855,16 @@ where
                         st.buffered_bytes -= (ids.len() as u64).saturating_mul(4);
                         break (next_emit, ids);
                     }
+                    let t_wait = Instant::now();
                     st = result_cv.wait(st).unwrap();
+                    emitter_wait_ns
+                        .fetch_add(t_wait.elapsed().as_nanos() as u64, S1Ordering::Relaxed);
                 }
             };
-            if let Err(e) = emit(doc_id, &ids) {
+            let t_emit = Instant::now();
+            let emit_res = emit(doc_id, &ids);
+            emitter_emit_ns.fetch_add(t_emit.elapsed().as_nanos() as u64, S1Ordering::Relaxed);
+            if let Err(e) = emit_res {
                 let mut st = state.lock().unwrap();
                 st.cancelled = true;
                 work_cv.notify_all();
@@ -798,6 +877,11 @@ where
     let mut stats = state.into_inner().unwrap().stats;
     stats.lanes = lanes;
     stats.emitted_docs = n_docs;
+    stats.front_wall_ms = t_front.elapsed().as_secs_f64() * 1e3;
+    stats.worker_tokenize_ms = worker_tokenize_ns.load(S1Ordering::Relaxed) as f64 / 1e6;
+    stats.worker_read_ms = worker_read_ns.load(S1Ordering::Relaxed) as f64 / 1e6;
+    stats.emitter_wait_ms = emitter_wait_ns.load(S1Ordering::Relaxed) as f64 / 1e6;
+    stats.emitter_emit_ms = emitter_emit_ns.load(S1Ordering::Relaxed) as f64 / 1e6;
     Ok(stats)
 }
 
@@ -821,6 +905,28 @@ fn tokenize_direct_parallel(
 }
 
 
+/// Execution-only subpass timers for the serial S1 push_doc emitter.
+#[derive(Clone, Copy, Debug, Default)]
+struct S1EmitterTimings {
+    push_doc_ms: f64,
+    validate_ms: f64,
+    tape_ids_ms: f64,
+    docs_ms: f64,
+}
+
+/// Execution-only subpass timers for the S1 finish passes.
+#[derive(Clone, Copy, Debug, Default)]
+struct S1FinishTimings {
+    workers: usize,
+    tape_finish_ms: f64,
+    sequence_hash_ms: f64,
+    docs_finish_ms: f64,
+    ids_hash_ms: f64,
+    qids_write_ms: f64,
+    tape_adopt_ms: f64,
+    wall_ms: f64,
+}
+
 /// S1 streaming front-end: one packed symbol tape (`S`, 3 B/symbol) plus a
 /// docs-row spool written sequentially as documents are tokenized. No
 /// corpus-proportional anonymous buffer is held; `finish` streams the reverse
@@ -831,6 +937,7 @@ struct ProductTapeSink {
     ids_hasher: Packed17BitHasher,
     running_tokens: u64,
     doc_count: u64,
+    emitter: S1EmitterTimings,
 }
 
 struct ProductTapeParts {
@@ -840,6 +947,7 @@ struct ProductTapeParts {
     sequence_sha256: [u8; 32],
     token_count: u64,
     doc_count: u64,
+    finish_timings: S1FinishTimings,
 }
 
 impl ProductTapeSink {
@@ -857,10 +965,17 @@ impl ProductTapeSink {
             ids_hasher: Packed17BitHasher::new(),
             running_tokens: 0,
             doc_count: 0,
+            emitter: S1EmitterTimings::default(),
         })
     }
 
+    fn emitter_timings(&self) -> S1EmitterTimings {
+        self.emitter
+    }
+
     fn push_doc(&mut self, ids: &[u32], expect_count: Option<u32>) -> Result<u32> {
+        let t_total = Instant::now();
+        let t_val = Instant::now();
         validate_content_token_ids(ids)?;
         let tok_count = u32::try_from(ids.len()).map_err(|_| {
             anyhow!("TOKEN_INDEX_INVALID_TOKEN_ID: doc {} token count exceeds u32", self.doc_count)
@@ -872,37 +987,121 @@ impl ProductTapeSink {
                 self.doc_count
             );
         }
+        self.emitter.validate_ms += t_val.elapsed().as_secs_f64() * 1e3;
+        let t_tape = Instant::now();
         for &id in ids {
             self.ids_hasher.push(id)?;
             // XSTK3 virtual-END internal mapping: public content token t -> code t+1.
             self.s_writer.push(encode_token_virtual_end_content(id)?)?;
         }
+        self.emitter.tape_ids_ms += t_tape.elapsed().as_secs_f64() * 1e3;
+        let t_docs = Instant::now();
         self.docs_writer
             .push(self.running_tokens, tok_count, tok_count == 0)?;
+        self.emitter.docs_ms += t_docs.elapsed().as_secs_f64() * 1e3;
         self.running_tokens += u64::from(tok_count);
         self.doc_count += 1;
+        self.emitter.push_doc_ms += t_total.elapsed().as_secs_f64() * 1e3;
         Ok(tok_count)
     }
 
-    fn finish(mut self, scratch_dir: &Path) -> Result<ProductTapeParts> {
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn finish(self, scratch_dir: &Path) -> Result<ProductTapeParts> {
+        self.finish_with_workers(scratch_dir, 1)
+    }
+
+    /// Finish the S1 tape: the serial S tape sequence SHA pass runs in a
+    /// scoped background thread overlapped with the parallel reverse `Q.ids`
+    /// write and the parallel Q-column boundary validation.  All digests and
+    /// fail-closed checks are the exact sequential ones.
+    fn finish_with_workers(mut self, scratch_dir: &Path, workers: usize) -> Result<ProductTapeParts> {
+        let t_finish = Instant::now();
+        let t_tape = Instant::now();
         // XSTK3 stores one virtual END sentinel (code 0) at S[N-1]; no SEP/TERM
         // symbol is inserted anywhere in the content tape.
         self.s_writer.push(TOKEN_VIRTUAL_END_CODE)?;
         let s_path = self.s_writer.path.clone();
         let s_tape = self.s_writer.finish()?;
-        let sequence_sha256 = packed_tape_sequence_sha256(&s_tape)?;
-        let (spool, counts_sha) = self.docs_writer.finish()?;
-        let token_id_stream_sha256 = self.ids_hasher.finish();
+        let tape_finish_ms = t_tape.elapsed().as_secs_f64() * 1e3;
         let q_column = scratch_dir.join("Q.ids");
-        write_q_ids_from_packed_with_term(
-            &q_column,
-            &s_tape,
-            u64::from(TOKEN_VIRTUAL_END_ALPHABET.sigma),
-            TOKEN_VIRTUAL_END_CODE,
-        )?;
+        let ProductTapeSink {
+            docs_writer,
+            ids_hasher,
+            emitter,
+            ..
+        } = self;
+        let mut timings = S1FinishTimings {
+            workers,
+            tape_finish_ms,
+            ..S1FinishTimings::default()
+        };
+        let (seq_res, docs_res, token_id_stream_sha256, qids_res, adopt_res) = std::thread::scope(|sc| {
+            let seq_handle = sc.spawn(|| {
+                let t_seq = Instant::now();
+                let r = packed_tape_sequence_sha256(&s_tape);
+                (r, t_seq.elapsed().as_secs_f64() * 1e3)
+            });
+            let t_docs = Instant::now();
+            let docs_res = docs_writer.finish();
+            timings.docs_finish_ms = t_docs.elapsed().as_secs_f64() * 1e3;
+            let t_ids = Instant::now();
+            let ids = ids_hasher.finish();
+            timings.ids_hash_ms = t_ids.elapsed().as_secs_f64() * 1e3;
+            let mut qids_res: Result<()> = Ok(());
+            if docs_res.is_ok() {
+                let t_q = Instant::now();
+                qids_res = write_q_ids_from_packed_with_term_workers(
+                    &q_column,
+                    &s_tape,
+                    u64::from(TOKEN_VIRTUAL_END_ALPHABET.sigma),
+                    TOKEN_VIRTUAL_END_CODE,
+                    workers,
+                );
+                timings.qids_write_ms = t_q.elapsed().as_secs_f64() * 1e3;
+            }
+            let mut adopt_res: Result<(SymbolTape, crate::symbol_boundary::DocumentTable)> =
+                Err(anyhow!("TOKEN_INDEX_GLOBAL_TABLE_INVALID: S1 docs finish failed before tape adopt"));
+            if docs_res.is_ok() && qids_res.is_ok() {
+                let (spool, _) = docs_res.as_ref().unwrap();
+                let t_adopt = Instant::now();
+                adopt_res = token_virtual_end_tape_from_spool_with_workers(
+                    q_column.clone(),
+                    spool.clone(),
+                    workers,
+                );
+                timings.tape_adopt_ms = t_adopt.elapsed().as_secs_f64() * 1e3;
+            }
+            let (seq_res, seq_ms) = seq_handle.join().unwrap_or_else(|_| {
+                (
+                    Err(anyhow!("TOKEN_INDEX_GLOBAL_TABLE_INVALID: S1 sequence hash worker panicked")),
+                    0.0,
+                )
+            });
+            timings.sequence_hash_ms = seq_ms;
+            (seq_res, docs_res, ids, qids_res, adopt_res)
+        });
+        let sequence_sha256 = seq_res?;
+        let (_spool, counts_sha) = docs_res?;
+        qids_res?;
+        let (tape, _docs) = adopt_res?;
         drop(s_tape);
         let _ = std::fs::remove_file(&s_path);
-        let (tape, _docs) = token_virtual_end_tape_from_spool(q_column, spool)?;
+        timings.wall_ms = t_finish.elapsed().as_secs_f64() * 1e3;
+        eprintln!(
+            "TOKEN_BUILD_S1_FINISH workers={} tape_finish_ms={:.3} sequence_hash_overlap_ms={:.3} docs_finish_ms={:.3} ids_hash_ms={:.3} qids_write_ms={:.3} tape_adopt_ms={:.3} wall_ms={:.3} push_doc_ms={:.3} push_doc_validate_ms={:.3} push_doc_tape_ms={:.3} push_doc_docs_ms={:.3}",
+            timings.workers,
+            timings.tape_finish_ms,
+            timings.sequence_hash_ms,
+            timings.docs_finish_ms,
+            timings.ids_hash_ms,
+            timings.qids_write_ms,
+            timings.tape_adopt_ms,
+            timings.wall_ms,
+            emitter.push_doc_ms,
+            emitter.validate_ms,
+            emitter.tape_ids_ms,
+            emitter.docs_ms,
+        );
         Ok(ProductTapeParts {
             token_count: tape.token_count,
             doc_count: tape.doc_count,
@@ -910,8 +1109,19 @@ impl ProductTapeSink {
             token_id_stream_sha256,
             token_counts_sha256: crate::bounded::hex32(&counts_sha),
             sequence_sha256,
+            finish_timings: timings,
         })
     }
+}
+
+fn log_s1_emitter_timings(stage: &str, emitter: S1EmitterTimings) {
+    eprintln!(
+        "TOKEN_BUILD_S1_EMITTER stage={stage} push_doc_ms={:.3} push_doc_validate_ms={:.3} push_doc_tape_ms={:.3} push_doc_docs_ms={:.3}",
+        emitter.push_doc_ms,
+        emitter.validate_ms,
+        emitter.tape_ids_ms,
+        emitter.docs_ms,
+    );
 }
 
 /// S0 charged-budget gate: charge the selected cap profile from the
@@ -1193,6 +1403,7 @@ pub(crate) fn command(args: &[String]) -> Result<()> {
         }
     };
     let journal_path = scratch.path("journal.jsonl");
+    crate::bounded::note_fd_high_water();
 
     // ------------------------------------------------------------ shared state
     let mut tier1_opt: Option<Tier1> = None;
@@ -1213,6 +1424,8 @@ pub(crate) fn command(args: &[String]) -> Result<()> {
     let mut direct_raw_file_bytes: Option<u64> = None;
     let mut tier1_open_ms = 0.0f64;
     let mut tokenize_ms = 0.0f64;
+    let mut s1_finish_timings = S1FinishTimings::default();
+    let mut s1_emitter_timings = S1EmitterTimings::default();
     let mut direct_rederive = false;
 
     if a.mode == InputKind::Tier1Sidecar {
@@ -1250,7 +1463,10 @@ pub(crate) fn command(args: &[String]) -> Result<()> {
             "TOKEN_INDEX_GLOBAL_TABLE_INVALID: doc token sum {} != tier1 total_tokens {token_count}",
             sink.running_tokens
         );
-        let parts = sink.finish(&scratch.dir)?;
+        s1_emitter_timings = sink.emitter_timings();
+        log_s1_emitter_timings("tier1_sidecar", s1_emitter_timings);
+        let parts = sink.finish_with_workers(&scratch.dir, a.threads)?;
+        s1_finish_timings = parts.finish_timings;
         ensure!(
             parts.token_id_stream_sha256 == tier1.token_id_stream_sha256()
                 && parts.token_counts_sha256 == tier1.token_counts_sha256(),
@@ -1419,7 +1635,10 @@ pub(crate) fn command(args: &[String]) -> Result<()> {
                 sink.doc_count == n_docs && sink.running_tokens == tier1.total_tokens(),
                 "TOKEN_INDEX_GLOBAL_TABLE_INVALID: validation sequence count mismatch"
             );
-            let parts = sink.finish(&scratch.dir)?;
+            s1_emitter_timings = sink.emitter_timings();
+            log_s1_emitter_timings("validated_against_tier1", s1_emitter_timings);
+            let parts = sink.finish_with_workers(&scratch.dir, a.threads)?;
+            s1_finish_timings = parts.finish_timings;
             ensure!(
                 parts.doc_count == ev.doc_count
                     && parts.token_count == ev.token_count
@@ -1493,7 +1712,8 @@ pub(crate) fn command(args: &[String]) -> Result<()> {
             eprintln!(
                 "TOKEN_BUILD_S1_STATS lanes={} emitted_docs={} max_window_bytes={} max_window_docs={} \
                  max_buffered_docs={} max_buffered_bytes={} max_in_flight_doc_bytes={} \
-                 tokenize_ms={tokenize_ms:.2} parallel=true",
+                 tokenize_ms={tokenize_ms:.2} front_wall_ms={:.3} worker_tokenize_ms={:.3} \
+                 worker_read_ms={:.3} emitter_wait_ms={:.3} emitter_push_doc_ms={:.3} parallel=true",
                 s1_stats.lanes,
                 s1_stats.emitted_docs,
                 s1_stats.max_window_bytes,
@@ -1501,9 +1721,17 @@ pub(crate) fn command(args: &[String]) -> Result<()> {
                 s1_stats.max_buffered_docs,
                 s1_stats.max_buffered_bytes,
                 s1_stats.max_in_flight_doc_bytes,
+                s1_stats.front_wall_ms,
+                s1_stats.worker_tokenize_ms,
+                s1_stats.worker_read_ms,
+                s1_stats.emitter_wait_ms,
+                s1_stats.emitter_emit_ms,
             );
             let final_tokens = sink.running_tokens;
-            let parts = sink.finish(&scratch.dir)?;
+            s1_emitter_timings = sink.emitter_timings();
+            log_s1_emitter_timings("direct_parallel", s1_emitter_timings);
+            let parts = sink.finish_with_workers(&scratch.dir, a.threads)?;
+            s1_finish_timings = parts.finish_timings;
             direct_stream_sha = Some(parts.token_id_stream_sha256.clone());
             direct_counts_sha = Some(parts.token_counts_sha256.clone());
             product_parts = Some(parts);
@@ -1674,6 +1902,7 @@ pub(crate) fn command(args: &[String]) -> Result<()> {
         a.threads,
         a.exec_range_ranks,
     )?;
+    crate::bounded::note_fd_high_water();
     let expansion_total_ms = t_exp.elapsed().as_secs_f64() * 1e3;
 
     // ------------------------------------------------------------- manifest extras
@@ -1966,6 +2195,7 @@ pub(crate) fn command(args: &[String]) -> Result<()> {
         &partial_path,
     )?;
     let pack_ms = t_pack.elapsed().as_secs_f64() * 1e3;
+    crate::bounded::note_fd_high_water();
     append_journal(
         &journal_path,
         &json!({
@@ -1976,19 +2206,66 @@ pub(crate) fn command(args: &[String]) -> Result<()> {
         }),
     )?;
 
-    // Fail-closed open validation of the packed .partial container before publish.
-    let t_val = Instant::now();
+    // Fail-closed open validation of the packed .partial container before
+    // publish.  The post-build bound direct-input rehash runs in background
+    // threads started after the pack completes and overlaps this validation;
+    // its results are verified before publish with the identical digests and
+    // refusal names/ordering.
+    let t_post_input = Instant::now();
     let partial_str = partial_path.to_string_lossy().to_string();
-    let idx = Xstk3Index::open(&partial_str)?;
-    if let Some(tier1) = &tier1_opt {
-        if input_mode_id == INPUT_MODE_TIER1_SIDECAR {
-            idx.validate_identity(tier1)?;
-        } else {
-            idx.validate_sidecar_compat(tier1)?;
+    let mut open_val_ms = 0.0f64;
+    let (val_res, post_input_hashes) = std::thread::scope(|sc| {
+        let mut hash_handles = Vec::new();
+        if builtin_opt.is_some() {
+            for (label, path, _bytes_pre, _sha_pre, prefix_bytes) in &direct_input_pre {
+                let label = label.clone();
+                let path = path.clone();
+                let prefix = *prefix_bytes;
+                hash_handles.push(sc.spawn(move || -> Result<(u64, [u8; 32])> {
+                    match prefix {
+                        Some(n) => sha256_file_prefix(Path::new(&path), n).map_err(|e| {
+                            anyhow!(
+                                "TOKEN_INDEX_INPUT_MUTATED: bound direct input {label} {path} changed/truncated during the build: {e}"
+                            )
+                        }),
+                        None => sha256_file(Path::new(&path)),
+                    }
+                }));
+            }
         }
-    }
-    let index_validation_ms = t_val.elapsed().as_secs_f64() * 1e3;
+        let t_open = Instant::now();
+        let val_res: Result<Xstk3Index> = (|| {
+            let idx = Xstk3Index::open(&partial_str)?;
+            if let Some(tier1) = &tier1_opt {
+                if input_mode_id == INPUT_MODE_TIER1_SIDECAR {
+                    idx.validate_identity(tier1)?;
+                } else {
+                    idx.validate_sidecar_compat(tier1)?;
+                }
+            }
+            Ok(idx)
+        })();
+        open_val_ms = t_open.elapsed().as_secs_f64() * 1e3;
+        let mut hashes = Vec::with_capacity(hash_handles.len());
+        for h in hash_handles {
+            hashes.push(h.join().unwrap_or_else(|_| {
+                Err(anyhow!(
+                    "TOKEN_INDEX_INPUT_MUTATED: bound direct input hash worker panicked"
+                ))
+            }));
+        }
+        (val_res, hashes)
+    });
+    let idx = val_res?;
+    let index_validation_ms = open_val_ms;
+    let post_input_hash_ms = t_post_input.elapsed().as_secs_f64() * 1e3;
     drop(idx);
+    crate::bounded::note_fd_high_water();
+    eprintln!(
+        "TOKEN_BUILD_INPUT_CHECK validation_wall_ms={index_validation_ms:.3} post_input_hash_wall_ms={post_input_hash_ms:.3} direct_inputs={} fd_high_water={}",
+        direct_input_pre.len(),
+        crate::bounded::note_fd_high_water(),
+    );
 
     // Pre/post bound input identity: no mutation.
     if let Some(tier1) = &tier1_opt {
@@ -2008,15 +2285,18 @@ pub(crate) fn command(args: &[String]) -> Result<()> {
         );
     }
     if builtin_opt.is_some() {
-        for (label, path, bytes_pre, sha_pre, prefix_bytes) in &direct_input_pre {
-            let (bytes_post, sha_post) = match prefix_bytes {
-                Some(n) => sha256_file_prefix(Path::new(path), *n).map_err(|e| {
-                    anyhow!(
-                        "TOKEN_INDEX_INPUT_MUTATED: bound direct input {label} {path} changed/truncated during the build: {e}"
-                    )
-                })?,
-                None => sha256_file(Path::new(path))?,
-            };
+        ensure!(
+            post_input_hashes.len() == direct_input_pre.len(),
+            "TOKEN_INDEX_INPUT_MUTATED: bound direct input hash count {} != {}",
+            post_input_hashes.len(),
+            direct_input_pre.len()
+        );
+        for (
+            (label, path, bytes_pre, sha_pre, _prefix_bytes),
+            hash_res,
+        ) in direct_input_pre.iter().zip(post_input_hashes.into_iter())
+        {
+            let (bytes_post, sha_post) = hash_res?;
             ensure!(
                 *bytes_pre == bytes_post && *sha_pre == sha_post,
                 "TOKEN_INDEX_INPUT_MUTATED: bound direct input {label} {path} changed during the build (pre {}/{bytes_pre}B, post {}/{bytes_post}B)",
@@ -2043,7 +2323,10 @@ pub(crate) fn command(args: &[String]) -> Result<()> {
     if let Ok(dirf) = File::open(out_parent) {
         let _ = dirf.sync_all();
     }
-    let out_sha = sha256_file(&out_path)?.1;
+    // Reuse the incremental SHA-256 over the exact bytes written to the
+    // `.partial` file (synced before publish and hard-linked unchanged):
+    // re-hashing the published output would be an identical serial pass.
+    let out_sha = summary.file_sha256;
     append_journal(
         &journal_path,
         &json!({
@@ -2089,6 +2372,77 @@ pub(crate) fn command(args: &[String]) -> Result<()> {
 
     let wall_s = t0.elapsed().as_secs_f64();
     let range_count = global_index.range_count;
+    let fd_high_water = crate::bounded::note_fd_high_water().max(crate::bounded::fd_high_water());
+    append_journal(
+        &journal_path,
+        &json!({
+            "phase": "execution_timing",
+            "s1_finish": {
+                "workers": s1_finish_timings.workers,
+                "tape_finish_ms": s1_finish_timings.tape_finish_ms,
+                "sequence_hash_ms": s1_finish_timings.sequence_hash_ms,
+                "docs_finish_ms": s1_finish_timings.docs_finish_ms,
+                "ids_hash_ms": s1_finish_timings.ids_hash_ms,
+                "qids_write_ms": s1_finish_timings.qids_write_ms,
+                "tape_adopt_ms": s1_finish_timings.tape_adopt_ms,
+                "wall_ms": s1_finish_timings.wall_ms,
+            },
+            "s1_emitter": {
+                "push_doc_ms": s1_emitter_timings.push_doc_ms,
+                "validate_ms": s1_emitter_timings.validate_ms,
+                "tape_ids_ms": s1_emitter_timings.tape_ids_ms,
+                "docs_ms": s1_emitter_timings.docs_ms,
+            },
+            "s3": {
+                "prelude_ms": exp_stats.s3_prelude_ms,
+                "inverse_succ_ms": exp_stats.s3_inverse_succ_ms,
+                "occ_index_ms": exp_stats.s3_occ_index_ms,
+                "setup_ms": exp_stats.s3_setup_ms,
+                "layers": exp_stats.s3.layer_count,
+                "desc_scan_ms": exp_stats.s3.desc_scan_ms,
+                "route_ms": exp_stats.s3.route_ms,
+                "fused_ms": exp_stats.s3.fused_ms,
+                "stitch_ms": exp_stats.s3.stitch_ms,
+                "leaf_sort_ms": exp_stats.s3.leaf_sort_ms,
+                "layer_lines": exp_stats.s3.layers.iter().map(|l| json!({
+                    "layer": l.layer,
+                    "kind": l.kind,
+                    "depth": l.depth,
+                    "stage": l.stage,
+                    "records": l.records,
+                    "groups": l.groups,
+                    "blocks": l.blocks,
+                    "desc_scan_ms": l.desc_scan_ms,
+                    "route_ms": l.route_ms,
+                    "fused_ms": l.fused_ms,
+                    "stitch_ms": l.stitch_ms,
+                    "leaf_sort_ms": l.leaf_sort_ms,
+                    "leaf_runs": l.leaf_runs,
+                    "leaf_records": l.leaf_records,
+                    "wall_ms": l.wall_ms,
+                    "fd_high_water": l.fd_high_water,
+                })).collect::<Vec<_>>(),
+                "merge": {
+                    "blocks": exp_stats.s3.merge_blocks,
+                    "spools": exp_stats.s3.merge_spools,
+                    "states": exp_stats.s3.merge_states,
+                    "scan_ms": exp_stats.s3.merge_scan_ms,
+                    "merge_ms": exp_stats.s3.merge_ms,
+                    "digest_ms": exp_stats.s3.merge_digest_ms,
+                    "hash_tail_ms": exp_stats.s3.merge_hash_tail_ms,
+                    "wall_ms": exp_stats.s3.merge_wall_ms,
+                },
+            },
+            "s4": {
+                "wavelet_ms": exp_stats.s4_wavelet_ms,
+                "validate_ms": exp_stats.s4_wavelet_validate_ms,
+                "decode_ms": exp_stats.s4_decode_ms,
+                "verify_ms": exp_stats.s4_verify_ms,
+                "member_hash_ms": exp_stats.s4_member_hash_ms,
+            },
+            "fd_high_water": fd_high_water,
+        }),
+    )?;
     eprintln!(
         "TOKEN_BUILD_STATS out={} out_bytes={} out_sha256={} logical_index_sha256={} wall_s={wall_s:.3} \
          peak_rss_kb={} rss_start_kb={rss_start_kb} rss_end_kb={} threads={} docs={} tokens={} \
@@ -2098,7 +2452,16 @@ pub(crate) fn command(args: &[String]) -> Result<()> {
          exec_range_ranks={} pfp_levels={} expansion_total_ms={expansion_total_ms:.2} \
          expansion_ms={:.2} verification_ms={:.2} pack_ms={pack_ms:.2} \
          index_validation_ms={index_validation_ms:.2} tokenize_ms={tokenize_ms:.2} \
-         s4_wavelet_ms={:.2} s4_decode_ms={:.2} s4_lf_ms={:.2} \
+         s4_wavelet_ms={:.2} s4_validate_ms={:.2} s4_decode_ms={:.2} s4_verify_ms={:.2} \
+         s4_member_hash_ms={:.2} s4_lf_ms={:.2} \
+         s3_prelude_ms={:.2} s3_inverse_succ_ms={:.2} s3_occ_index_ms={:.2} s3_setup_ms={:.2} \
+         s3_layers={} s3_desc_scan_ms={:.2} s3_route_ms={:.2} s3_fused_ms={:.2} \
+         s3_stitch_ms={:.2} s3_leaf_sort_ms={:.2} \
+         s3_merge_blocks={} s3_merge_scan_ms={:.2} s3_merge_ms={:.2} \
+         s3_merge_digest_ms={:.2} s3_merge_hash_tail_ms={:.2} \
+         s1_finish_ms={:.2} s1_qids_write_ms={:.2} s1_tape_adopt_ms={:.2} \
+         s1_sequence_hash_ms={:.2} s1_finish_workers={} \
+         fd_high_water={fd_high_water} \
          tier1_open_ms={tier1_open_ms:.1} loadavg={} input_mode={} policy={} \
          scratch_cleanup_files={} scratch_cleanup_bytes={} scratch_cleanup_failed={} \
          direct_suffix_oracle_in_builder=false",
@@ -2123,8 +2486,31 @@ pub(crate) fn command(args: &[String]) -> Result<()> {
         exp_stats.expansion_wall_ms,
         exp_stats.verification_wall_ms,
         exp_stats.s4_wavelet_ms,
+        exp_stats.s4_wavelet_validate_ms,
         exp_stats.s4_decode_ms,
+        exp_stats.s4_verify_ms,
+        exp_stats.s4_member_hash_ms,
         exp_stats.s4_lf_ms,
+        exp_stats.s3_prelude_ms,
+        exp_stats.s3_inverse_succ_ms,
+        exp_stats.s3_occ_index_ms,
+        exp_stats.s3_setup_ms,
+        exp_stats.s3.layer_count,
+        exp_stats.s3.desc_scan_ms,
+        exp_stats.s3.route_ms,
+        exp_stats.s3.fused_ms,
+        exp_stats.s3.stitch_ms,
+        exp_stats.s3.leaf_sort_ms,
+        exp_stats.s3.merge_blocks,
+        exp_stats.s3.merge_scan_ms,
+        exp_stats.s3.merge_ms,
+        exp_stats.s3.merge_digest_ms,
+        exp_stats.s3.merge_hash_tail_ms,
+        s1_finish_timings.wall_ms,
+        s1_finish_timings.qids_write_ms,
+        s1_finish_timings.tape_adopt_ms,
+        s1_finish_timings.sequence_hash_ms,
+        s1_finish_timings.workers,
         loadavg(),
         input_mode_str,
         policy_name,

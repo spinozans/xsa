@@ -1363,13 +1363,25 @@ pub fn token_virtual_end_tape_from_spool(
     q_column: PathBuf,
     spool: DocsSpool,
 ) -> Result<(SymbolTape, DocumentTable)> {
+    token_virtual_end_tape_from_spool_with_workers(q_column, spool, 1)
+}
+
+/// Worker-dial variant of [`token_virtual_end_tape_from_spool`]: parallel
+/// Q-column boundary validation with exact chunk counts and the exact final
+/// symbol carried across chunks; identical tape/refusals.
+pub fn token_virtual_end_tape_from_spool_with_workers(
+    q_column: PathBuf,
+    spool: DocsSpool,
+    workers: usize,
+) -> Result<(SymbolTape, DocumentTable)> {
     let policy = BoundaryPolicy::TOKEN_VIRTUAL_END;
     let docs = DocumentTable::from_token_virtual_spool(policy, &spool)?;
-    let tape = SymbolTape::from_bounded_with_policy(
+    let tape = SymbolTape::from_bounded_with_policy_workers(
         TOKEN_VIRTUAL_END_ALPHABET,
         policy,
         q_column,
         spool,
+        workers,
     )?;
     docs.validate_tape(&tape)?;
     Ok((tape, docs))
@@ -2723,7 +2735,28 @@ mod tests {
             w.finish().unwrap()
         };
         let (disk_tape, disk_docs) =
-            token_virtual_end_tape_from_spool(q_path, spool).unwrap();
+            token_virtual_end_tape_from_spool(q_path.clone(), spool.clone()).unwrap();
+        // Parallel Q-column boundary validation carries exact chunk counts and
+        // the final symbol; it adopts an identical tape with 4 workers.
+        let (disk_tape4, disk_docs4) =
+            token_virtual_end_tape_from_spool_with_workers(q_path.clone(), spool.clone(), 4)
+                .unwrap();
+        assert_eq!(disk_tape4.load_q_symbols().unwrap(), disk_tape.load_q_symbols().unwrap());
+        assert_eq!(disk_docs4, disk_docs);
+        // Same fail-closed refusal name/message for workers 1 and 4 when an
+        // early symbol is the virtual END.
+        let bad_q = dir.path().join("Q_bad.ids");
+        let mut qbytes = fs::read(&q_path).unwrap();
+        qbytes[64..68].copy_from_slice(&0u32.to_le_bytes());
+        fs::write(&bad_q, &qbytes).unwrap();
+        let e1 = token_virtual_end_tape_from_spool_with_workers(bad_q.clone(), spool.clone(), 1)
+            .unwrap_err()
+            .to_string();
+        let e4 = token_virtual_end_tape_from_spool_with_workers(bad_q, spool.clone(), 4)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(e1, e4);
+        assert!(e1.contains("virtual END must be the single final Q symbol"), "{e1}");
         assert_eq!(disk_docs, mem_docs);
         assert_eq!(disk_tape.policy, mem_tape.policy);
         assert_eq!(disk_tape.symbol_count, mem_tape.symbol_count);
