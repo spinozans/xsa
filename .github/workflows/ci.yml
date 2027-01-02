@@ -9,7 +9,11 @@ on:
 
 jobs:
   build-test:
-    runs-on: ubuntu-latest
+    # Pinned to 24.04, not ubuntu-latest: newer runner images ship only
+    # CMake 4 (apt and preinstalled in /usr/local), which removed the
+    # cmake_minimum_required(< 3.5) compatibility the vendored sdsl-lite
+    # still needs; 24.04's apt CMake 3.28 matches the documented build host.
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
@@ -23,6 +27,10 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y g++ cmake make patch zlib1g-dev libssl-dev python3
+          # Prefer the apt CMake for the build/test steps: the runner image
+          # also preinstalls a newer CMake in /usr/local, and CMake 4 rejects
+          # the vendored sdsl-lite's cmake_minimum_required(< 3.5).
+          echo /usr/bin >> "$GITHUB_PATH"
 
       - name: Build (release, locked)
         run: cargo build --release --locked
