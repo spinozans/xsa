@@ -126,7 +126,7 @@ Rust unit/integration tests (includes format, oracle and invariance suites):
 cargo test --release --locked --bin xsa
 ```
 
-Current baseline for this repository: **269 passed / 0 failed / 2 ignored**.
+Current baseline for this repository: **271 passed / 0 failed / 2 ignored**.
 The five failures that were pre-existing at the source commit were fixed
 against the current contracts at extraction (no coverage weakened): the
 retired `--skip-fit-check` / `--wit-ram-gb` / `--finish-as-gb` knobs now have
@@ -193,3 +193,9 @@ XSA_BUILD_QUALIFIERS=1 cargo build --release --locked ...
 - Forward-only formats: this build reads exactly SXI2 v10 (byte) and XSTK3 v3
   (token). Older shapes are refused by name with the rebuild instruction;
   there is no `--legacy-*` escape hatch.
+- **Post-pack cleanup is automatic.** A successful `xsa token-build` removes
+  its retained generated S4/docs scratch (`docs.spool`, `s4/wavelet.bin`,
+  `s4/samples_s3.bin`) after publish; there is no flag or environment switch,
+  and failure paths keep scratch intact. Operator decision: `/mnt/nvme1n1` is
+  allowed for scratch and verifier scratch, and `/mnt/nvme2n1` remains
+  allowed.

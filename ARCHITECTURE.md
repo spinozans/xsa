@@ -94,6 +94,8 @@ S3  S3-LAYERFLAT expansion (owned-offset prefix radix)
 S4  streaming wavelet build (levels = alphabet levels) + inverse-decode verify
 S5  XSTK3 pack (manifest, docs, C, wavelet, SA members)
 S6  fail-closed validation
+S7  post-pack scratch cleanup (success only: docs.spool, s4/wavelet.bin,
+     s4/samples_s3.bin; journal/logs and unknown/user files untouched)
 ```
 
 ### 2.1 S2 — the PFP lift
@@ -160,7 +162,10 @@ level per alphabet bit (`levels`), 512-bit rank blocks, over all `n` rows,
 with an inverse decode verifying the member before acceptance. The global
 members are the C table (`sigma+1` cumulative counts; virtual END frequency
 exactly 1), the wavelet, and SA samples (every 64th row's position for
-LF-walk reconstruction).
+LF-walk reconstruction). Once the container is packed, open-validated and
+published, S7 removes the retained `docs.spool`, `s4/wavelet.bin` and
+`s4/samples_s3.bin` scratch files; failure paths leave scratch for inspection
+and no journal/log or unknown/user file is removed.
 
 ## 3. Artifact adapters
 
@@ -174,7 +179,8 @@ ordinals; empty documents and the all-empty corpus are valid edges. Exact
 answers validate candidate rows against the DocumentTable (NO-CROSS
 exclusion; document-end rows classified as virtual SEP) and report honest
 candidate-row cost. Full format and query contracts: [FORMATS.md](FORMATS.md)
-§1.
+§1. The token build's post-pack cleanup is limited to its known generated
+S4/docs scratch files; it never changes container bytes or the logical digest.
 
 ### 3.2 Byte — SXI2 v10 (product path today)
 

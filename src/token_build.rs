@@ -377,6 +377,57 @@ impl Scratch {
     }
 }
 
+/// Generated token-build scratch files that outlive S4/expansion but are fully
+/// consumed once the XSTK3 container has been packed, open-validated and
+/// published: the docs spool and the streamed global wavelet/SA-samples member
+/// sources.  Cleanup is restricted to exactly these paths; journal/logs and
+/// unknown/user files are never touched.
+const POST_PACK_SCRATCH_FILES: [&str; 3] = ["docs.spool", "s4/wavelet.bin", "s4/samples_s3.bin"];
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ScratchCleanup {
+    removed: Vec<(String, u64)>,
+    failed: Vec<(String, String)>,
+}
+
+impl ScratchCleanup {
+    fn removed_bytes(&self) -> u64 {
+        self.removed.iter().map(|(_, bytes)| *bytes).sum()
+    }
+}
+
+/// Success-path post-pack cleanup under the user-supplied scratch root.  Never
+/// follows a non-regular file at a generated path and never removes a missing
+/// path as an error; failures are reported in the returned receipt instead of
+/// failing an already-published build.
+fn cleanup_post_pack_scratch(scratch: &Path) -> ScratchCleanup {
+    let mut cleanup = ScratchCleanup::default();
+    for rel in POST_PACK_SCRATCH_FILES {
+        let path = scratch.join(rel);
+        let meta = match std::fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                cleanup.failed.push((rel.to_string(), e.to_string()));
+                continue;
+            }
+        };
+        if !meta.file_type().is_file() {
+            cleanup
+                .failed
+                .push((rel.to_string(), "not a regular file; left untouched".to_string()));
+            continue;
+        }
+        let bytes = meta.len();
+        match std::fs::remove_file(&path) {
+            Ok(()) => cleanup.removed.push((rel.to_string(), bytes)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => cleanup.failed.push((rel.to_string(), e.to_string())),
+        }
+    }
+    cleanup
+}
+
 fn sha256_file(path: &Path) -> Result<(u64, [u8; 32])> {
     let mut f = File::open(path).with_context(|| format!("token-build: open {}", path.display()))?;
     let mut h = sha2::Sha256::new();
@@ -2003,6 +2054,39 @@ pub(crate) fn command(args: &[String]) -> Result<()> {
         }),
     )?;
 
+    // Post-pack cleanup (success path only): the published container has been
+    // open-validated and the input-mutation checks have passed, so the
+    // retained S4/docs scratch inputs are no longer needed.  This never runs
+    // on a failure path and removes only the known generated files; it cannot
+    // change container bytes or the logical digest.
+    let scratch_cleanup = cleanup_post_pack_scratch(&scratch.dir);
+    append_journal(
+        &journal_path,
+        &json!({
+            "phase": "scratch_cleanup",
+            "removed_files": scratch_cleanup.removed.len(),
+            "removed_bytes": scratch_cleanup.removed_bytes(),
+            "failed_files": scratch_cleanup.failed.len(),
+            "removed": scratch_cleanup.removed.iter().map(|(path, bytes)| json!({
+                "path": path,
+                "bytes": bytes,
+            })).collect::<Vec<_>>(),
+            "failed": scratch_cleanup.failed.iter().map(|(path, error)| json!({
+                "path": path,
+                "error": error,
+            })).collect::<Vec<_>>(),
+        }),
+    )?;
+    eprintln!(
+        "TOKEN_BUILD_SCRATCH_CLEANUP removed_files={} removed_bytes={} failed_files={}",
+        scratch_cleanup.removed.len(),
+        scratch_cleanup.removed_bytes(),
+        scratch_cleanup.failed.len(),
+    );
+    for (path, error) in &scratch_cleanup.failed {
+        eprintln!("TOKEN_BUILD_SCRATCH_CLEANUP_FAILED path={path} error={error}");
+    }
+
     let wall_s = t0.elapsed().as_secs_f64();
     let range_count = global_index.range_count;
     eprintln!(
@@ -2016,6 +2100,7 @@ pub(crate) fn command(args: &[String]) -> Result<()> {
          index_validation_ms={index_validation_ms:.2} tokenize_ms={tokenize_ms:.2} \
          s4_wavelet_ms={:.2} s4_decode_ms={:.2} s4_lf_ms={:.2} \
          tier1_open_ms={tier1_open_ms:.1} loadavg={} input_mode={} policy={} \
+         scratch_cleanup_files={} scratch_cleanup_bytes={} scratch_cleanup_failed={} \
          direct_suffix_oracle_in_builder=false",
         out_path_str,
         summary.file_bytes,
@@ -2043,6 +2128,9 @@ pub(crate) fn command(args: &[String]) -> Result<()> {
         loadavg(),
         input_mode_str,
         policy_name,
+        scratch_cleanup.removed.len(),
+        scratch_cleanup.removed_bytes(),
+        scratch_cleanup.failed.len(),
     );
     println!(
         "xsa token-build: wrote {out_path_str} ({} B, XSTK3 v3, {n_docs} docs, \
@@ -2381,6 +2469,59 @@ mod tests {
         // Out-of-range content id is refused by the token validator.
         let e = sink2.push_doc(&[100_278], None).unwrap_err().to_string();
         assert!(e.contains("INVALID_TOKEN_ID"), "{e}");
+    }
+
+    #[test]
+    fn post_pack_cleanup_removes_known_scratch_files_and_preserves_unrelated() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("s4")).unwrap();
+        std::fs::create_dir_all(root.join("s3")).unwrap();
+        std::fs::write(root.join("docs.spool"), vec![1u8; 4096]).unwrap();
+        std::fs::write(root.join("s4/wavelet.bin"), vec![2u8; 8192]).unwrap();
+        std::fs::write(root.join("s4/samples_s3.bin"), vec![3u8; 2048]).unwrap();
+        // Journal, logs, and unrelated/user files must all survive.
+        std::fs::write(root.join("journal.jsonl"), b"{\"phase\":\"published\"}\n").unwrap();
+        std::fs::write(root.join("xsa-build.log"), b"build log\n").unwrap();
+        std::fs::write(root.join("user-notes.txt"), b"keep me").unwrap();
+        std::fs::write(root.join("s4/keep.bin"), b"user data").unwrap();
+        std::fs::write(root.join("s3/keep.bin"), b"user data").unwrap();
+
+        let cleanup = cleanup_post_pack_scratch(root);
+        assert!(cleanup.failed.is_empty(), "{:?}", cleanup.failed);
+        let mut removed = cleanup.removed.clone();
+        removed.sort();
+        assert_eq!(
+            removed,
+            vec![
+                ("docs.spool".to_string(), 4096),
+                ("s4/samples_s3.bin".to_string(), 2048),
+                ("s4/wavelet.bin".to_string(), 8192),
+            ]
+        );
+        assert_eq!(cleanup.removed_bytes(), 4096 + 2048 + 8192);
+        assert!(!root.join("docs.spool").exists());
+        assert!(!root.join("s4/wavelet.bin").exists());
+        assert!(!root.join("s4/samples_s3.bin").exists());
+        for keep in [
+            "journal.jsonl",
+            "xsa-build.log",
+            "user-notes.txt",
+            "s4/keep.bin",
+            "s3/keep.bin",
+        ] {
+            assert!(root.join(keep).exists(), "{keep} must be preserved");
+        }
+        assert_eq!(
+            std::fs::read(root.join("journal.jsonl")).unwrap(),
+            b"{\"phase\":\"published\"}\n"
+        );
+        // A second pass is a no-op: already-retired generated files are absent,
+        // not failures, and unrelated files still survive.
+        let again = cleanup_post_pack_scratch(root);
+        assert!(again.removed.is_empty());
+        assert!(again.failed.is_empty());
+        assert!(root.join("user-notes.txt").exists());
     }
 
     #[test]

@@ -74,6 +74,16 @@ or wall time. Admission control is physical:
   (`TOKEN_INDEX_CAP_PROFILE_RETIRED`); fixed output/scratch/RSS/wall refusal
   names are retired. There is **no environment-variable resource-policy or
   cap selector** — no hidden gate.
+- **Scratch filesystems (operator decision).** `/mnt/nvme1n1` is allowed for
+  scratch and verifier scratch; `/mnt/nvme2n1` remains allowed.
+- **Post-pack scratch cleanup.** After an XSTK3 token build has successfully
+  packed, open-validated and atomically published its container, the builder
+  removes the known retained generated scratch files under `-T`
+  (`docs.spool`, `s4/wavelet.bin`, `s4/samples_s3.bin`). Cleanup runs only on
+  the success path (never on refusal, validation failure or debug paths) and
+  never removes journals, logs or unknown/user files. This prevents a 100 GB
+  build from leaving ~61.9 GB (and a 1 TB build from leaving ~619 GB) of
+  retained S4/docs scratch after publication.
 - **Attempt controls (gate runner, not product caps).** Large runs execute in
   a dedicated systemd user scope with cgroup v2 limits:
   `memory.max` 512 GiB, `memory.high` 480 GiB, `swap.max` 0,
@@ -93,9 +103,10 @@ or wall time. Admission control is physical:
   2,097,152-position leaf-window bound remains a correctness guard.
 - **Stage telemetry.** Every build journals `TOKEN_BUILD_BUDGET` (projected
   output/scratch/RSS/wall, actual free bytes, the 110% margin),
-  `TOKEN_SPACE_EXPANSION_RESIDENT` (S3/S4 charges), and `TOKEN_BUILD_STATS`
-  (actual wall, peak RSS, per-stage timings). Every command reports wall and
-  CPU cost.
+  `TOKEN_SPACE_EXPANSION_RESIDENT` (S3/S4 charges),
+  `TOKEN_BUILD_SCRATCH_CLEANUP` (post-pack retired files/bytes), and
+  `TOKEN_BUILD_STATS` (actual wall, peak RSS, per-stage timings, cleanup
+  receipt). Every command reports wall and CPU cost.
 
 ## 4. The 1 TB reference (open items, not run)
 
