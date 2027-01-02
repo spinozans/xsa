@@ -388,11 +388,34 @@ pub fn charge_stage_ledger(n: u64, d: u64, m: u64, k: u64, sigma: u64) -> StageL
 /// table member).
 const ALPHABET_COUNT: u64 = 100_280;
 
+/// Exact bit width of values `0..=max_value` (0 for the sole value 0).
+fn value_bit_width(max_value: u64) -> u64 {
+    u64::from(u64::BITS - max_value.leading_zeros())
+}
+
+/// GOR v2 compact byte SXI2 ordered leaf-spool projection bytes:
+/// - BWT symbols: 8 bits/row (byte virtual-END alphabet, 1 B/row);
+/// - positions: `ceil(log2 n)` bits/row packed continuously, rounded up;
+/// - LCP: canonical LEB128 projected at 1 B/row (single-byte `0..=127` fast
+///   path; longer values escape exactly through continuation bytes);
+/// - coalesced rank-adjacent leaf descriptors: `ceil(n/8)` allowance.
+/// The SXI2 row-sample column and durable prefix column are omitted (samples
+/// derive from exact per-row positions at the ordered merge).
+pub fn gor_v2_byte_ordered_spool_bytes(n: u64) -> u64 {
+    let p_bits = value_bit_width(n.saturating_sub(1));
+    let pos = mul(n, p_bits).div_ceil(8);
+    let sym = mul(n, 8).div_ceil(8);
+    let lcp = n;
+    let desc = n.div_ceil(8);
+    add(add(add(add(64, pos), sym), lcp), desc)
+}
+
 /// Byte virtual-END adapter stage ledger telemetry: same bounded S3/S4/S5
-/// geometry as [`charge_stage_ledger`] (W15-C one-stage 17-bit route and
-/// 17-bit continuous leaf spool, no permutation bitmap) with a 1 B/symbol
-/// BWT and a raw-backed Q source (the raw file is the only text copy, so no
-/// `Q.ids` column and no `S` tape are charged in scratch). Telemetry and
+/// geometry as [`charge_stage_ledger`] with a 1 B/symbol BWT, a raw-backed Q
+/// source (the raw file is the only text copy, so no `Q.ids` column and no
+/// `S` tape are charged in scratch), and the GOR v2 compact SXI2 ordered leaf
+/// spool (bit-packed positions, canonical LEB128 LCP, byte symbols, coalesced
+/// descriptors; row samples and prefix columns omitted). Telemetry and
 /// physical-fit input only; the token `charge_stage_ledger` projections and
 /// exact assertions are unchanged.
 pub fn charge_byte_adapter_stage_ledger(n: u64, d: u64, m: u64, k: u64) -> StageLedger {
@@ -418,7 +441,7 @@ pub fn charge_byte_adapter_stage_ledger(n: u64, d: u64, m: u64, k: u64) -> Stage
     let s2 = add(add(q_col, parse_scratch), add(higher_levels, lift_postings));
     let prelude = add(add(add(q_col, l1_columns), samples), docs);
     let flat_route = add(64, mul(n, 9));
-    let flat_spool = add(64, mul(n, 19) / 8);
+    let flat_spool = gor_v2_byte_ordered_spool_bytes(n);
     let flat_phase = add(add(add(add(q_col, flat_route), flat_spool), samples), docs);
     let s3 = prelude.max(flat_phase);
     let wavelet_phase = add(add(add(mul(2, s_tape), wavelet_member), samples), docs);
@@ -1334,18 +1357,72 @@ mod tests {
         let docs = 32 + 16 * d;
         let samples = n.div_ceil(64) * 8;
         let flat_route = 64 + n * 9;
-        let flat_spool = 64 + (n * 19) / 8;
+        let flat_spool = gor_v2_byte_ordered_spool_bytes(n);
         let flat_phase = flat_route + flat_spool + samples + docs;
         let l1_columns = (64 + m) + (64 + k * (4 + 5)) + (64 + m * 4);
         let prelude = l1_columns + samples + docs;
         assert_eq!(led.s3, prelude.max(flat_phase));
         assert_eq!(led.s3, flat_phase);
+        // The byte ledger charges projection-specific compact ordered bytes,
+        // not the token-shaped 19/8N minimal spool.
+        assert_eq!(flat_spool, 159_639_038_702);
+        assert_eq!(led.s3, 384_005_605_472);
         // The token ledger keeps its exact Q.ids copy term and W15-C pin.
         assert_eq!(
             charge_stage_ledger(GB100_N, GB100_D, GB100_M, GB100_K, 100_280).s3,
             380_935_624_022
         );
-        assert!(charge_stage_ledger(GB100_N, GB100_D, GB100_M, GB100_K, 100_280).s3 > led.s3);
+    }
+
+    #[test]
+    fn gor_v2_byte_projection_is_exact_at_100gb_and_pile() {
+        // Byte 100 GB SXI2 corpus (100 GB + virtual END) and Pile (1.31 TB + END).
+        const BYTE_100G_N: u64 = 100_000_000_001;
+        const PILE_N: u64 = 1_310_000_000_001;
+        assert_eq!(value_bit_width(BYTE_100G_N - 1), 37);
+        assert_eq!(value_bit_width(PILE_N - 1), 41);
+        assert_eq!(gor_v2_byte_ordered_spool_bytes(BYTE_100G_N), 675_000_000_072);
+        assert_eq!(gor_v2_byte_ordered_spool_bytes(PILE_N), 9_497_500_000_073);
+        // Components: bit-packed ceil(log2 n) positions + 8-bit symbols +
+        // one-byte canonical LEB128 LCP fast path + coalesced descriptor
+        // allowance; no row-sample or prefix columns.
+        let pos100 = (BYTE_100G_N * 37).div_ceil(8);
+        assert_eq!(pos100, 462_500_000_005);
+        assert_eq!(
+            gor_v2_byte_ordered_spool_bytes(BYTE_100G_N),
+            64 + pos100 + BYTE_100G_N + BYTE_100G_N + BYTE_100G_N.div_ceil(8)
+        );
+        // Exact byte-adapter S3 ledger at the 100 GB SXI2 geometry.
+        let led100 = charge_byte_adapter_stage_ledger(
+            BYTE_100G_N,
+            16_119_767,
+            794_063_213,
+            256,
+        );
+        let docs100 = 32 + 16 * 16_119_767;
+        let samples100 = BYTE_100G_N.div_ceil(64) * 8;
+        assert_eq!(samples100, 12_500_000_008);
+        assert_eq!(
+            led100.s3,
+            64 + BYTE_100G_N * 9
+                + gor_v2_byte_ordered_spool_bytes(BYTE_100G_N)
+                + samples100
+                + docs100
+        );
+        assert_eq!(led100.s3, 1_587_757_916_457);
+        // Exact Pile projection: still ~9.5 TB of ordered spool alone,
+        // well above the ~3.5 TB Pile disk target (GOR v2 is not Pile-fit;
+        // streaming SXI2 fragments remain the next stage).
+        let pile_spool = gor_v2_byte_ordered_spool_bytes(PILE_N);
+        assert_eq!(pile_spool, 9_497_500_000_073);
+        assert!(pile_spool > 3_500_000_000_000);
+        let led_pile = charge_byte_adapter_stage_ledger(
+            PILE_N,
+            161_197_670,
+            7_925_043_000,
+            256,
+        );
+        assert_eq!(led_pile.s3, 21_453_829_162_906);
     }
 
     #[test]

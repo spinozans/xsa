@@ -142,6 +142,16 @@ impl RecordProjection {
         !self.is_minimal()
     }
 
+    /// GOR v2 compact ordered-spool encoding: the SXI2 `(p, lcp, pred)`
+    /// projection without a prefix column.  Positions pack continuously at
+    /// `ceil(log2 n)` bits, LCP values use canonical LEB128 varints (long
+    /// values escape exactly through the continuation chain), row samples and
+    /// durable prefix columns are omitted, and rank-adjacent leaf runs
+    /// coalesce into one descriptor.  The logical ordered rows are unchanged.
+    pub fn is_gor_v2(&self) -> bool {
+        self.need_p && self.need_lcp && self.prefix_len == 0
+    }
+
     /// Fail-closed projection validation: LCP and prefix deltas need the
     /// per-row position column, and prefix deltas need the exact LCP column.
     pub fn validate(&self) -> Result<()> {
@@ -5981,6 +5991,69 @@ fn flat_spool_sym_bits(sigma: u32) -> usize {
     flat_prev_bits(sigma).max(1)
 }
 
+/// Bit width of one GOR v2 packed position: `ceil(log2 n)` bits for the
+/// `0..n` position domain (`0` when `n == 1`, `1` for `n == 2`, `2` for
+/// `n == 3..=4`, ...).  LSB-first continuous packing starts in the leaf-spool
+/// `pos` column; the final merge expands every position to `u64`.
+#[inline]
+fn gor_v2_pos_bits(n: u64) -> usize {
+    flat_bits_for(n.saturating_sub(1))
+}
+
+/// Canonical LEB128 encoding of one GOR v2 LCP value.  `0..=127` are the
+/// single-byte form; larger values escape through the continuation chain and
+/// are carried exactly (full `u64`, up to 10 bytes), never truncated.
+#[inline]
+fn write_gor_lcp_varint(buf: &mut Vec<u8>, v: u64) {
+    let mut tmp = [0u8; 10];
+    let n = encode_varint_into(&mut tmp, v);
+    buf.extend_from_slice(&tmp[..n]);
+}
+
+/// Decode one canonical LEB128 GOR v2 LCP value byte-by-byte.  The closure
+/// returns `None` on a clean EOF.  Overlong/non-canonical encodings and
+/// values wider than `u64` refuse by name so long LCP escapes are exact and
+/// unambiguous.
+fn decode_gor_lcp_varint(mut next: impl FnMut() -> Result<Option<u8>>) -> Result<u64> {
+    let first = next()?.ok_or_else(|| {
+        anyhow!("ORDERED_RECORD_POSITION_INVALID: truncated ordered LCP varint")
+    })?;
+    let mut v = u64::from(first & 0x7f);
+    if first & 0x80 == 0 {
+        return Ok(v);
+    }
+    let mut shift = 7u32;
+    let mut bytes = 1usize;
+    loop {
+        let b = next()?.ok_or_else(|| {
+            anyhow!("ORDERED_RECORD_POSITION_INVALID: truncated ordered LCP varint")
+        })?;
+        bytes += 1;
+        ensure!(
+            shift < 64,
+            "ORDERED_RECORD_POSITION_INVALID: ordered LCP varint overflow"
+        );
+        let chunk = u64::from(b & 0x7f);
+        ensure!(
+            shift < 63 || chunk <= 1,
+            "ORDERED_RECORD_POSITION_INVALID: ordered LCP varint overflow"
+        );
+        v |= chunk << shift;
+        if b & 0x80 == 0 {
+            ensure!(
+                b != 0,
+                "ORDERED_RECORD_POSITION_INVALID: non-canonical overlong ordered LCP varint"
+            );
+            return Ok(v);
+        }
+        ensure!(
+            bytes < 10,
+            "ORDERED_RECORD_POSITION_INVALID: ordered LCP varint overflow"
+        );
+        shift += 7;
+    }
+}
+
 #[inline]
 fn flat_gid_width(n: u64) -> usize {
     flat_bytes_for(n.saturating_sub(1))
@@ -8026,8 +8099,13 @@ fn flat_scan_desc_partitions(
 /// Per-layer rank-ordered leaf spool: run descriptor stream `(gap varint, len
 /// varint)`, BWT-symbol payload and SA-sample payload.  Runs are appended in
 /// strictly increasing base order and rank-adjacent leaves coalesce into one
-/// run descriptor when no per-row boundary column is present; the final k-way
-/// merge over layer spools emits exact rank order.
+/// run descriptor; the final k-way merge over layer spools emits exact rank
+/// order.  The GOR v2 compact SXI2 projection (`RecordProjection::is_gor_v2`)
+/// replaces the fixed-width position/LCP columns with bit-packed positions
+/// (`ceil(log2 n)` bits, LSB-first continuous), canonical LEB128 LCP varints
+/// (exact long-value escapes), omits the row-sample and prefix columns, and
+/// coalesces rank-adjacent leaves by materializing their boundary LCP from
+/// the prior leaf tail and structural hint.
 #[derive(Clone, Copy, Debug, Default)]
 struct FlatPendingRun {
     base: u64,
@@ -8046,7 +8124,9 @@ struct FlatSpoolInfo {
     lcp_path: Option<PathBuf>,
     prefix_path: Option<PathBuf>,
     p_w: usize,
+    p_bits: usize,
     prefix_sym_w: usize,
+    compact: bool,
     projection: RecordProjection,
 }
 
@@ -8067,6 +8147,10 @@ struct FlatLayerSpool {
     lcp_writer: Option<std::io::BufWriter<File>>,
     prefix_writer: Option<std::io::BufWriter<File>>,
     p_w: usize,
+    p_bits: usize,
+    compact: bool,
+    pos_acc: u128,
+    pos_nbits: u32,
     prefix_sym_w: usize,
     projection: RecordProjection,
     sym_buf: Vec<u8>,
@@ -8075,6 +8159,7 @@ struct FlatLayerSpool {
     lcp_buf: Vec<u8>,
     prefix_buf: Vec<u8>,
     pending: Option<FlatPendingRun>,
+    pending_last_p: Option<u64>,
     last_end: u64,
     runs: u64,
 }
@@ -8098,6 +8183,12 @@ impl FlatLayerSpool {
         );
         let projection = ctx.projection;
         projection.validate()?;
+        let compact = projection.is_gor_v2();
+        let p_bits = gor_v2_pos_bits(ctx.n);
+        ensure!(
+            p_bits <= 64,
+            "ORDERED_RECORD_POSITION_INVALID: packed position width {p_bits} exceeds 64 bits"
+        );
         let desc_path = ctx.next_seg_path("ld");
         let sym_path = ctx.next_seg_path("ls");
         let samp_path = ctx.next_seg_path("la");
@@ -8130,7 +8221,9 @@ impl FlatLayerSpool {
             samp_path: samp_path.clone(),
             desc_writer: Some(open_spool_writer(&desc_path)?),
             sym_writer: Some(open_spool_writer(&sym_path)?),
-            samp_writer: Some(open_spool_writer(&samp_path)?),
+            // GOR v2 omits the row-sample column: the merge derives the
+            // `(p+1) % n` sample from the exact per-row position.
+            samp_writer: if compact { None } else { Some(open_spool_writer(&samp_path)?) },
             sym_bits,
             sym_acc: 0,
             sym_nbits: 0,
@@ -8141,6 +8234,10 @@ impl FlatLayerSpool {
             lcp_writer,
             prefix_writer,
             p_w,
+            p_bits,
+            compact,
+            pos_acc: 0,
+            pos_nbits: 0,
             prefix_sym_w,
             projection,
             sym_buf: Vec::new(),
@@ -8149,6 +8246,7 @@ impl FlatLayerSpool {
             lcp_buf: Vec::new(),
             prefix_buf: Vec::new(),
             pending: None,
+            pending_last_p: None,
             last_end: 0,
             runs: 0,
         })
@@ -8174,14 +8272,93 @@ impl FlatLayerSpool {
             .as_mut()
             .ok_or_else(|| anyhow!("TOKEN_SPACE_EXPANSION_ORDER_INVALID: leaf spool writer closed"))?
             .write_all(&self.sym_buf)?;
-        self.samp_buf.clear();
-        for &v in samples {
-            self.samp_buf.extend_from_slice(&v.to_le_bytes());
+        if !self.compact {
+            self.samp_buf.clear();
+            for &v in samples {
+                self.samp_buf.extend_from_slice(&v.to_le_bytes());
+            }
+            self.samp_writer
+                .as_mut()
+                .ok_or_else(|| anyhow!("TOKEN_SPACE_EXPANSION_ORDER_INVALID: leaf spool writer closed"))?
+                .write_all(&self.samp_buf)?;
         }
-        self.samp_writer
+        Ok(())
+    }
+    /// Write one GOR v2 compact SXI2 leaf run's position and LCP columns.
+    /// Positions pack continuously LSB-first at `ceil(log2 n)` bits; LCP
+    /// values are canonical LEB128 varints.  `first_lcp` is the exact boundary
+    /// LCP for a rank-adjacent coalesced leaf, or `0` for a new run's
+    /// placeholder (resolved from the descriptor at the final merge).
+    fn write_compact_columns(
+        &mut self,
+        ctx: &S3Ctx,
+        pos: &[u64],
+        lcp: &[u64],
+        first_lcp: u64,
+    ) -> Result<()> {
+        ensure!(
+            self.compact && self.projection.need_p && self.projection.need_lcp,
+            "ORDERED_RECORD_PROJECTION_INVALID: compact columns require the GOR v2 projection"
+        );
+        ensure!(
+            lcp.len() == pos.len(),
+            "ORDERED_RECORD_PROJECTION_INVALID: leaf LCP length mismatch"
+        );
+        for (i, &p) in pos.iter().enumerate() {
+            ensure!(
+                p < ctx.n,
+                "ORDERED_RECORD_POSITION_INVALID: leaf position {p} outside tape length {}",
+                ctx.n
+            );
+            let v = if i == 0 { first_lcp } else { lcp[i] };
+            if i > 0 {
+                let bound = ctx.n - pos[i - 1].max(p);
+                ensure!(
+                    v <= bound,
+                    "ORDERED_RECORD_POSITION_INVALID: leaf LCP {v} exceeds suffix bound {bound} at positions {}/{}",
+                    pos[i - 1],
+                    p
+                );
+            }
+            ensure!(
+                v <= ctx.n.saturating_sub(1),
+                "ORDERED_RECORD_POSITION_INVALID: leaf LCP {v} outside tape length {}",
+                ctx.n
+            );
+        }
+        self.pos_buf.clear();
+        self.pos_buf
+            .reserve(pos.len().saturating_mul(self.p_bits).div_ceil(8) + 8);
+        for &p in pos {
+            if self.p_bits > 0 {
+                ensure!(
+                    flat_fits_bits(p, self.p_bits),
+                    "ORDERED_RECORD_POSITION_INVALID: leaf position {p} exceeds {} packed bits",
+                    self.p_bits
+                );
+                self.pos_acc |= u128::from(p) << self.pos_nbits;
+                self.pos_nbits += self.p_bits as u32;
+                while self.pos_nbits >= 8 {
+                    self.pos_buf.push((self.pos_acc & 0xff) as u8);
+                    self.pos_acc >>= 8;
+                    self.pos_nbits -= 8;
+                }
+            }
+        }
+        self.pos_writer
             .as_mut()
-            .ok_or_else(|| anyhow!("TOKEN_SPACE_EXPANSION_ORDER_INVALID: leaf spool writer closed"))?
-            .write_all(&self.samp_buf)?;
+            .ok_or_else(|| anyhow!("ORDERED_RECORD_PROJECTION_INVALID: leaf pos writer closed"))?
+            .write_all(&self.pos_buf)?;
+        self.lcp_buf.clear();
+        self.lcp_buf.reserve(pos.len().saturating_mul(2) + 8);
+        write_gor_lcp_varint(&mut self.lcp_buf, first_lcp);
+        for &v in &lcp[1..] {
+            write_gor_lcp_varint(&mut self.lcp_buf, v);
+        }
+        self.lcp_writer
+            .as_mut()
+            .ok_or_else(|| anyhow!("ORDERED_RECORD_PROJECTION_INVALID: leaf lcp writer closed"))?
+            .write_all(&self.lcp_buf)?;
         Ok(())
     }
     /// Write the optional projection columns for one leaf run.  The first row
@@ -8334,10 +8511,16 @@ impl FlatLayerSpool {
         self.pending = Some(FlatPendingRun { base, len, ..FlatPendingRun::default() });
         Ok(())
     }
-    /// Append one projected leaf run.  When only the position column is
-    /// requested, adjacent runs coalesce and keep the first boundary fields;
-    /// with LCP or prefix columns every leaf stays a distinct descriptor so
-    /// its placeholder first-row LCP is resolved at the merge boundary.
+    /// Append one projected leaf run.  In the GOR v2 compact SXI2 shape,
+    /// rank-adjacent leaves coalesce into one descriptor: the boundary LCP
+    /// between the prior leaf tail and the new leaf head is materialized from
+    /// the structural hint (an exact Normal sibling boundary needs no Q read;
+    /// otherwise `lcp_q` resolves the residual exactly) and written into the
+    /// LCP column, so only descriptor gaps still need merge-time resolution.
+    /// When only the position column is requested, adjacent runs coalesce and
+    /// keep the first boundary fields; with a prefix column every leaf stays a
+    /// distinct descriptor so its placeholder first-row LCP is resolved at the
+    /// merge boundary.
     #[allow(clippy::too_many_arguments)]
     fn append_run_projected(
         &mut self,
@@ -8361,6 +8544,65 @@ impl FlatLayerSpool {
                 && self.projection.need_p,
             "ORDERED_RECORD_PROJECTION_INVALID: empty or mismatched projected leaf run"
         );
+        if self.compact {
+            let lcp = lcp.ok_or_else(|| {
+                anyhow!("ORDERED_RECORD_PROJECTION_INVALID: compact spool missing leaf LCP values")
+            })?;
+            ensure!(
+                lcp.len() == pos.len(),
+                "ORDERED_RECORD_PROJECTION_INVALID: leaf LCP length mismatch"
+            );
+            if let Some(p) = self.pending {
+                let pend_end = p.base + p.len;
+                ensure!(
+                    base >= pend_end,
+                    "TOKEN_SPACE_EXPANSION_ORDER_INVALID: leaf run base {base} overlaps pending end {pend_end}"
+                );
+                if base == pend_end {
+                    let prev_tail_p = self.pending_last_p.ok_or_else(|| {
+                        anyhow!("ORDERED_RECORD_POSITION_INVALID: missing previous leaf tail before rank {base}")
+                    })?;
+                    let first_p = pos[0];
+                    let bound = ctx.n - prev_tail_p.max(first_p);
+                    ensure!(
+                        first_p != prev_tail_p,
+                        "ORDERED_RECORD_POSITION_INVALID: duplicate suffix position {first_p} in LCP pair"
+                    );
+                    let boundary = if hint.first_exact {
+                        ensure!(
+                            hint.first_known <= bound,
+                            "ORDERED_RECORD_POSITION_INVALID: boundary LCP lower bound {} exceeds suffix bound {bound} for positions {prev_tail_p}/{first_p}",
+                            hint.first_known
+                        );
+                        hint.first_known
+                    } else {
+                        ctx.lcp_q(prev_tail_p, first_p, hint.first_known)?
+                    };
+                    self.write_payload(syms, samples)?;
+                    self.write_compact_columns(ctx, pos, lcp, boundary)?;
+                    self.pending = Some(FlatPendingRun { base: p.base, len: p.len + len, ..p });
+                    self.pending_last_p = pos.last().copied();
+                    return Ok(());
+                }
+                self.flush_pending()?;
+            }
+            ensure!(
+                base >= self.last_end,
+                "TOKEN_SPACE_EXPANSION_ORDER_INVALID: leaf run base {base} overlaps previous leaf end {}",
+                self.last_end
+            );
+            self.write_payload(syms, samples)?;
+            self.write_compact_columns(ctx, pos, lcp, 0)?;
+            self.pending = Some(FlatPendingRun {
+                base,
+                len,
+                first_p: pos[0],
+                first_known: hint.first_known,
+                first_exact: hint.first_exact,
+            });
+            self.pending_last_p = pos.last().copied();
+            return Ok(());
+        }
         let coalesce = !self.projection.need_lcp && self.projection.prefix_len == 0;
         if let Some(p) = self.pending {
             let pend_end = p.base + p.len;
@@ -8372,6 +8614,7 @@ impl FlatLayerSpool {
                 self.write_payload(syms, samples)?;
                 self.write_optional_columns(ctx, pos, None)?;
                 self.pending = Some(FlatPendingRun { base: p.base, len: p.len + len, ..p });
+                self.pending_last_p = pos.last().copied();
                 return Ok(());
             }
             self.flush_pending()?;
@@ -8390,6 +8633,7 @@ impl FlatLayerSpool {
             first_known: hint.first_known,
             first_exact: hint.first_exact,
         });
+        self.pending_last_p = pos.last().copied();
         Ok(())
     }
     fn finish(mut self) -> Result<Option<FlatSpoolInfo>> {
@@ -8403,6 +8647,16 @@ impl FlatLayerSpool {
                 .as_mut()
                 .ok_or_else(|| anyhow!("TOKEN_SPACE_EXPANSION_ORDER_INVALID: leaf spool writer closed"))?
                 .write_all(&self.sym_buf)?;
+        }
+        if self.compact && self.pos_nbits > 0 {
+            self.pos_buf.clear();
+            self.pos_buf.push((self.pos_acc & 0xff) as u8);
+            self.pos_nbits = 0;
+            self.pos_acc = 0;
+            self.pos_writer
+                .as_mut()
+                .ok_or_else(|| anyhow!("ORDERED_RECORD_PROJECTION_INVALID: leaf pos writer closed"))?
+                .write_all(&self.pos_buf)?;
         }
         if let Some(mut w) = self.desc_writer.take() {
             w.flush()?;
@@ -8446,7 +8700,9 @@ impl FlatLayerSpool {
             lcp_path: self.lcp_path,
             prefix_path: self.prefix_path,
             p_w: self.p_w,
+            p_bits: self.p_bits,
             prefix_sym_w: self.prefix_sym_w,
+            compact: self.compact,
             projection: self.projection,
         }))
     }
@@ -11814,7 +12070,7 @@ impl SpoolBitSource for SharedBufReader<'_> {
 
 struct SpoolBitReader<R> {
     inner: R,
-    acc: u64,
+    acc: u128,
     nbits: u32,
 }
 
@@ -11829,14 +12085,14 @@ impl<R: SpoolBitSource> SpoolBitReader<R> {
     }
     fn fill(&mut self, need: u32) -> Result<()> {
         ensure!(
-            need <= 56,
-            "TOKEN_SPACE_EXPANSION_ORDER_INVALID: leaf spool bit read width {need} exceeds 56"
+            need <= 64,
+            "TOKEN_SPACE_EXPANSION_ORDER_INVALID: leaf spool bit read width {need} exceeds 64"
         );
         while self.nbits < need {
             let b = self.inner.next_spool_bit_byte()?.ok_or_else(|| {
                 anyhow!("TOKEN_SPACE_EXPANSION_ORDER_INVALID: truncated flat spool stream")
             })?;
-            self.acc |= u64::from(b) << self.nbits;
+            self.acc |= u128::from(b) << self.nbits;
             self.nbits += 8;
         }
         Ok(())
@@ -11846,12 +12102,16 @@ impl<R: SpoolBitSource> SpoolBitReader<R> {
             return Ok(0);
         }
         ensure!(
-            bits <= 56,
-            "TOKEN_SPACE_EXPANSION_ORDER_INVALID: leaf spool symbol width {bits} exceeds 56 bits"
+            bits <= 64,
+            "TOKEN_SPACE_EXPANSION_ORDER_INVALID: leaf spool field width {bits} exceeds 64 bits"
         );
         self.fill(bits)?;
-        let mask = (1u64 << bits) - 1;
-        let v = self.acc & mask;
+        let mask: u128 = if bits == 64 {
+            u128::from(u64::MAX)
+        } else {
+            (1u128 << bits) - 1
+        };
+        let v = (self.acc & mask) as u64;
         self.acc >>= bits;
         self.nbits -= bits;
         Ok(v)
@@ -11879,7 +12139,7 @@ impl<R: SpoolBitSource> SpoolBitReader<R> {
             let b = self.inner.next_spool_bit_byte()?.ok_or_else(|| {
                 anyhow!("TOKEN_SPACE_EXPANSION_ORDER_INVALID: truncated flat spool stream")
             })?;
-            self.acc = u64::from(b) >> rem;
+            self.acc = u128::from(b) >> rem;
             self.nbits = 8 - rem;
         }
         Ok(())
@@ -12973,12 +13233,19 @@ fn read_gor_prefix_symbol(pipe: &mut BufFileReader, width: usize, sigma: u32) ->
 struct FlatOrderedSpoolState {
     desc: BufFileReader,
     sym: SpoolBitReader<BufFileReader>,
-    samp: BufFileReader,
+    /// Present on the byte-identical minimal/legacy projected spools;
+    /// `None` on GOR v2, whose samples derive from exact per-row positions.
+    samp: Option<BufFileReader>,
+    /// Fixed-width position column reader (non-compact projections).
     pos: Option<BufFileReader>,
+    /// GOR v2 bit-packed position column reader at `ceil(log2 n)` bits/row.
+    pos_bits: Option<SpoolBitReader<BufFileReader>>,
     lcp: Option<BufFileReader>,
     prefix: Option<BufFileReader>,
     sym_bits: usize,
     p_w: usize,
+    p_bits: usize,
+    compact: bool,
     prefix_sym_w: usize,
     projection: RecordProjection,
     prev_end: u64,
@@ -13013,6 +13280,12 @@ fn flat_emit_spools_ordered(
     let n = ctx.n;
     let sigma = ctx.sigma;
     let p_w = flat_bytes_for(n.saturating_sub(1));
+    let p_bits = gor_v2_pos_bits(n);
+    ensure!(
+        p_bits <= 64,
+        "ORDERED_RECORD_POSITION_INVALID: packed position width {p_bits} exceeds 64 bits"
+    );
+    let compact = projection.is_gor_v2();
     let prefix_len = usize::from(projection.prefix_len);
     ensure!(
         counts.len() == sigma as usize,
@@ -13027,6 +13300,8 @@ fn flat_emit_spools_ordered(
         ensure!(
             info.projection == projection
                 && info.p_w == p_w
+                && info.p_bits == p_bits
+                && info.compact == compact
                 && info.sym_bits == sym_bits,
             "ORDERED_RECORD_PROJECTION_INVALID: spool projection mismatch"
         );
@@ -13043,8 +13318,24 @@ fn flat_emit_spools_ordered(
             &info.sym_path,
             S3_FLAT_SPOOL_MERGE_BUF,
         )?);
-        let samp = BufFileReader::open(&info.samp_path, S3_FLAT_SPOOL_MERGE_BUF)?;
-        let pos = open_opt(&info.pos_path)?;
+        let samp = if compact {
+            None
+        } else {
+            Some(BufFileReader::open(&info.samp_path, S3_FLAT_SPOOL_MERGE_BUF)?)
+        };
+        let (pos, pos_bits) = if projection.need_p {
+            let path = info.pos_path.as_ref().ok_or_else(|| {
+                anyhow!("ORDERED_RECORD_PROJECTION_INVALID: missing leaf position column")
+            })?;
+            let r = BufFileReader::open(path, S3_FLAT_SPOOL_MERGE_BUF)?;
+            if compact {
+                (None, Some(SpoolBitReader::new(r)))
+            } else {
+                (Some(r), None)
+            }
+        } else {
+            (None, None)
+        };
         let lcp = open_opt(&info.lcp_path)?;
         let prefix = open_opt(&info.prefix_path)?;
         let st = FlatOrderedSpoolState {
@@ -13052,10 +13343,13 @@ fn flat_emit_spools_ordered(
             sym,
             samp,
             pos,
+            pos_bits,
             lcp,
             prefix,
             sym_bits: info.sym_bits,
             p_w: info.p_w,
+            p_bits: info.p_bits,
+            compact: info.compact,
             prefix_sym_w: info.prefix_sym_w,
             projection: info.projection,
             prev_end,
@@ -13114,11 +13408,18 @@ fn flat_emit_spools_ordered(
                 sym
             };
             let p = if projection.need_p {
-                let pr = st.pos.as_mut().ok_or_else(|| {
-                    anyhow!("ORDERED_RECORD_PROJECTION_INVALID: missing leaf position column")
-                })?;
-                pr.read_exact_into(&mut val_buf[..st.p_w])?;
-                let p = read_packed_at(&val_buf, 0, st.p_w);
+                let p = if st.compact {
+                    let pr = st.pos_bits.as_mut().ok_or_else(|| {
+                        anyhow!("ORDERED_RECORD_PROJECTION_INVALID: missing leaf position column")
+                    })?;
+                    pr.read_bits(st.p_bits as u32)?
+                } else {
+                    let pr = st.pos.as_mut().ok_or_else(|| {
+                        anyhow!("ORDERED_RECORD_PROJECTION_INVALID: missing leaf position column")
+                    })?;
+                    pr.read_exact_into(&mut val_buf[..st.p_w])?;
+                    read_packed_at(&val_buf, 0, st.p_w)
+                };
                 ensure!(
                     p < n,
                     "ORDERED_RECORD_POSITION_INVALID: ordered row position {p} outside tape length {n}"
@@ -13139,8 +13440,12 @@ fn flat_emit_spools_ordered(
                 let lr = st.lcp.as_mut().ok_or_else(|| {
                     anyhow!("ORDERED_RECORD_PROJECTION_INVALID: missing leaf LCP column")
                 })?;
-                lr.read_exact_into(&mut val_buf[..st.p_w])?;
-                let stored = read_packed_at(&val_buf, 0, st.p_w);
+                let stored = if st.compact {
+                    decode_gor_lcp_varint(|| lr.read_byte_opt())?
+                } else {
+                    lr.read_exact_into(&mut val_buf[..st.p_w])?;
+                    read_packed_at(&val_buf, 0, st.p_w)
+                };
                 if i == 0 {
                     ensure!(
                         stored == 0,
@@ -13217,18 +13522,27 @@ fn flat_emit_spools_ordered(
                 prev_global_prefix = cur_prefix;
             }
             if rank % SA_STRIDE == 0 {
-                let sa_r = st.samp.read_u64()?;
-                ensure!(
-                    sa_r < n,
-                    "TOKEN_INDEX_SA_SAMPLE_OUT_OF_RANGE: SA_R out of range"
-                );
-                if projection.need_p {
-                    let expect = (p + 1) % n;
+                let sa_r = if let Some(sr) = st.samp.as_mut() {
+                    let sa_r = sr.read_u64()?;
                     ensure!(
-                        sa_r == expect,
-                        "TOKEN_INDEX_SA_SAMPLE_OUT_OF_RANGE: SA_R sample {sa_r} != expected {expect} at rank {rank}"
+                        sa_r < n,
+                        "TOKEN_INDEX_SA_SAMPLE_OUT_OF_RANGE: SA_R out of range"
                     );
-                }
+                    if projection.need_p {
+                        let expect = (p + 1) % n;
+                        ensure!(
+                            sa_r == expect,
+                            "TOKEN_INDEX_SA_SAMPLE_OUT_OF_RANGE: SA_R sample {sa_r} != expected {expect} at rank {rank}"
+                        );
+                    }
+                    sa_r
+                } else {
+                    ensure!(
+                        st.compact && projection.need_p,
+                        "ORDERED_RECORD_PROJECTION_INVALID: missing leaf sample column for non-compact projection"
+                    );
+                    (p + 1) % n
+                };
                 samples_writer.write(&sa_r.to_le_bytes())?;
             }
             let row = OrderedRow {
@@ -13292,10 +13606,15 @@ fn flat_emit_spools_ordered(
             "ORDERED_RECORD_RANK_INVALID: trailing ordered descriptor bytes"
         );
         st.sym.finish_zero_padded()?;
-        ensure!(
-            st.samp.read_byte_opt()?.is_none(),
-            "ORDERED_RECORD_RANK_INVALID: trailing ordered sample column bytes"
-        );
+        if let Some(r) = st.samp.as_mut() {
+            ensure!(
+                r.read_byte_opt()?.is_none(),
+                "ORDERED_RECORD_RANK_INVALID: trailing ordered sample column bytes"
+            );
+        }
+        if let Some(r) = st.pos_bits.as_mut() {
+            r.finish_zero_padded()?;
+        }
         if let Some(r) = st.pos.as_mut() {
             ensure!(
                 r.read_byte_opt()?.is_none(),
@@ -13316,11 +13635,27 @@ fn flat_emit_spools_ordered(
         }
     }
     sink.finish()?;
+    let mut spool_bytes = 0u64;
+    for info in spools {
+        for p in [&info.desc_path, &info.sym_path, &info.samp_path] {
+            if let Ok(md) = fs::metadata(p) {
+                spool_bytes = spool_bytes.saturating_add(md.len());
+            }
+        }
+        for p in [info.pos_path.as_ref(), info.lcp_path.as_ref(), info.prefix_path.as_ref()]
+            .into_iter()
+            .flatten()
+        {
+            if let Ok(md) = fs::metadata(p) {
+                spool_bytes = spool_bytes.saturating_add(md.len());
+            }
+        }
+    }
     for info in spools {
         remove_flat_spool_files(info);
     }
     eprintln!(
-        "TOKEN_SPACE_EXPANSION_ORDERED n={n} sigma={sigma} rows={n} lcp_calls={} lcp_bytes={} prefix_len={}",
+        "TOKEN_SPACE_EXPANSION_ORDERED n={n} sigma={sigma} rows={n} lcp_calls={} lcp_bytes={} prefix_len={} compact={compact} spool_bytes={spool_bytes}",
         ctx.lcp_counter_calls(),
         ctx.lcp_counter_bytes(),
         projection.prefix_len
@@ -17917,6 +18252,15 @@ mod tests {
                     single_parent_rec: 3,
                 },
             ),
+            (
+                4usize,
+                2u64,
+                FlatOpts {
+                    part_bits: 1,
+                    part_max_rec: 4,
+                    single_parent_rec: 4,
+                },
+            ),
         ] {
             let (_s0, base) =
                 run_gor_arm(tape, workers, leaf_max, opts, RecordProjection::XSTK3_MINIMAL, None);
@@ -18210,6 +18554,39 @@ mod tests {
             .collect()
     }
 
+    fn encode_gor_v2_positions(pos: &[u64], p_bits: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut acc = 0u128;
+        let mut nbits = 0u32;
+        for &p in pos {
+            if p_bits > 0 {
+                acc |= u128::from(p) << nbits;
+                nbits += p_bits as u32;
+                while nbits >= 8 {
+                    out.push((acc & 0xff) as u8);
+                    acc >>= 8;
+                    nbits -= 8;
+                }
+            }
+        }
+        if nbits > 0 {
+            out.push((acc & 0xff) as u8);
+        }
+        out
+    }
+
+    fn decode_gor_lcp_bytes(bytes: &[u8]) -> Result<(u64, usize)> {
+        let mut at = 0usize;
+        let v = decode_gor_lcp_varint(|| {
+            let b = bytes.get(at).copied();
+            if b.is_some() {
+                at += 1;
+            }
+            Ok(b)
+        })?;
+        Ok((v, at))
+    }
+
     #[test]
     fn gor_projection_validation_refuses_bad_combinations() {
         let e = RecordProjection {
@@ -18444,13 +18821,24 @@ mod tests {
             &mut spool4,
         );
         let info4 = spool4.finish().unwrap().unwrap();
+        assert!(info4.compact);
         let lcp_path = info4.lcp_path.as_ref().unwrap();
-        let mut lbytes = fs::read(lcp_path).unwrap();
-        let pw = info4.p_w;
-        let mut bad = [0u8; 8];
-        let nb = put_packed(&mut bad, n, pw);
-        lbytes[pw..pw + nb].copy_from_slice(&bad[..nb]);
-        fs::write(lcp_path, &lbytes).unwrap();
+        let lbytes = fs::read(lcp_path).unwrap();
+        let mut vals = Vec::new();
+        let mut at = 0usize;
+        while at < lbytes.len() {
+            let (v, used) = decode_gor_lcp_bytes(&lbytes[at..]).unwrap();
+            assert!(used > 0);
+            vals.push(v);
+            at += used;
+        }
+        assert_eq!(vals.len() as u64, n);
+        vals[1] = n;
+        let mut bad_lcp = Vec::new();
+        for &v in &vals {
+            write_gor_lcp_varint(&mut bad_lcp, v);
+        }
+        fs::write(lcp_path, &bad_lcp).unwrap();
         let mut sink4 = GorCollectSink::default();
         let e = merge_projected_spools(dir4.path(), &ctx4, &[info4], None, &mut sink4)
             .unwrap_err()
@@ -18473,12 +18861,11 @@ mod tests {
             &mut spool5,
         );
         let info5 = spool5.finish().unwrap().unwrap();
+        assert!(info5.compact);
         let pos_path = info5.pos_path.as_ref().unwrap();
-        let mut pos_bytes = fs::read(pos_path).unwrap();
-        let pw = info5.p_w;
-        let mut dup = [0u8; 8];
-        let nb = put_packed(&mut dup, sa[0], pw);
-        pos_bytes[pw..pw + nb].copy_from_slice(&dup[..nb]);
+        let mut dup_pos = sa.clone();
+        dup_pos[1] = dup_pos[0];
+        let pos_bytes = encode_gor_v2_positions(&dup_pos, info5.p_bits);
         fs::write(pos_path, &pos_bytes).unwrap();
         let mut perm = gor_test_perm(n);
         let mut sink5 = GorCollectSink::default();
@@ -18550,5 +18937,377 @@ mod tests {
             assert_eq!(row.pred, oracle_pred[r], "long residual pred rank {r}");
         }
         assert!(order.stats.lcp_calls > 0);
+    }
+
+    #[test]
+    fn gor_v2_position_bit_width_boundaries_and_roundtrip() {
+        for (n, bits) in [
+            (1u64, 0usize),
+            (2, 1),
+            (3, 2),
+            (4, 2),
+            (5, 3),
+            (7, 3),
+            (8, 3),
+            (9, 4),
+            (255, 8),
+            (256, 8),
+            (257, 9),
+            (1u64 << 32, 32),
+            ((1u64 << 32) + 1, 33),
+        ] {
+            assert_eq!(gor_v2_pos_bits(n), bits, "ceil(log2 {n})");
+        }
+        // 257 rows need 9 packed bits; the continuous stream rounds to bytes.
+        let n = 257u64;
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = synthetic_projected_ctx(dir.path(), vec![0u32; n as usize], RecordProjection::SXI2);
+        let mut spool = FlatLayerSpool::new(&ctx, flat_spool_sym_bits(ctx.sigma)).unwrap();
+        let positions: Vec<u64> = (0..n).collect();
+        let syms: Vec<u32> = positions.iter().map(|&p| (p % 1000) as u32).collect();
+        let lcp = vec![0u64; n as usize];
+        spool
+            .append_run_projected(
+                &ctx,
+                0,
+                n,
+                &syms,
+                &[],
+                &positions,
+                Some(&lcp),
+                LeafBoundaryHint { first_known: 0, first_exact: true },
+            )
+            .unwrap();
+        let info = spool.finish().unwrap().unwrap();
+        assert!(info.compact);
+        assert_eq!(info.p_bits, 9);
+        let pos_raw = fs::read(info.pos_path.as_ref().unwrap()).unwrap();
+        assert_eq!(pos_raw.len(), (n as usize * 9).div_ceil(8));
+        let mut rd = SpoolBitReader::new(
+            BufFileReader::open(info.pos_path.as_ref().unwrap(), 1024).unwrap(),
+        );
+        for &p in &positions {
+            assert_eq!(rd.read_bits(9).unwrap(), p);
+        }
+        rd.finish_zero_padded().unwrap();
+
+        // n = 1 has zero position bits: the column is empty and reads 0.
+        let dir1 = tempfile::tempdir().unwrap();
+        let ctx1 = synthetic_projected_ctx(dir1.path(), vec![0u32], RecordProjection::SXI2);
+        let mut spool1 = FlatLayerSpool::new(&ctx1, flat_spool_sym_bits(ctx1.sigma)).unwrap();
+        spool1
+            .append_run_projected(
+                &ctx1,
+                0,
+                1,
+                &[0],
+                &[],
+                &[0],
+                Some(&[0]),
+                LeafBoundaryHint::default(),
+            )
+            .unwrap();
+        let info1 = spool1.finish().unwrap().unwrap();
+        assert_eq!(info1.p_bits, 0);
+        assert_eq!(fs::read(info1.pos_path.as_ref().unwrap()).unwrap().len(), 0);
+        let mut rd1 = SpoolBitReader::new(
+            BufFileReader::open(info1.pos_path.as_ref().unwrap(), 1024).unwrap(),
+        );
+        assert_eq!(rd1.read_bits(0).unwrap(), 0);
+        rd1.finish_zero_padded().unwrap();
+    }
+
+    #[test]
+    fn gor_v2_lcp_varint_escapes_are_canonical_and_exact() {
+        let cases: [(u64, &[u8]); 10] = [
+            (0, &[0x00]),
+            (1, &[0x01]),
+            (127, &[0x7f]),
+            (128, &[0x80, 0x01]),
+            (255, &[0xff, 0x01]),
+            (16_383, &[0xff, 0x7f]),
+            (16_384, &[0x80, 0x80, 0x01]),
+            ((1u64 << 28) - 1, &[0xff, 0xff, 0xff, 0x7f]),
+            (1u64 << 28, &[0x80, 0x80, 0x80, 0x80, 0x01]),
+            (
+                u64::MAX,
+                &[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01],
+            ),
+        ];
+        for (v, want) in cases {
+            let mut buf = Vec::new();
+            write_gor_lcp_varint(&mut buf, v);
+            assert_eq!(buf, want, "canonical LEB128 for {v}");
+            let (got, used) = decode_gor_lcp_bytes(&buf).unwrap();
+            assert_eq!((got, used), (v, want.len()), "roundtrip {v}");
+        }
+        // Sequential decode consumes exactly one code per row.
+        let mut seq = Vec::new();
+        for v in [0u64, 127, 128, 16_384, 1u64 << 28, u64::MAX] {
+            write_gor_lcp_varint(&mut seq, v);
+        }
+        let mut at = 0usize;
+        let mut got = Vec::new();
+        while at < seq.len() {
+            let (v, used) = decode_gor_lcp_bytes(&seq[at..]).unwrap();
+            got.push(v);
+            at += used;
+        }
+        assert_eq!(got, [0, 127, 128, 16_384, 1u64 << 28, u64::MAX]);
+        assert_eq!(at, seq.len());
+
+        // Malformed forms refuse by name: truncation, overlong encodings and
+        // >u64 continuation chains (no silent truncation of long LCPs).
+        for (bytes, want) in [
+            (&[][..], "truncated"),
+            (&[0x80][..], "truncated"),
+            (&[0x80, 0x00][..], "non-canonical overlong"),
+            (&[0x80, 0x80, 0x00][..], "non-canonical overlong"),
+            (&[0xff; 10][..], "overflow"),
+            (&[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x02][..], "overflow"),
+        ] {
+            let e = decode_gor_lcp_bytes(bytes).unwrap_err().to_string();
+            assert!(e.contains("ORDERED_RECORD_POSITION_INVALID"), "{e}");
+            assert!(e.contains(want), "{e}");
+        }
+
+        // A compact spool stores long LCP values as exact varints in order.
+        let n = 20_000u64;
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = synthetic_projected_ctx(dir.path(), vec![0u32; n as usize], RecordProjection::SXI2);
+        let mut spool = FlatLayerSpool::new(&ctx, flat_spool_sym_bits(ctx.sigma)).unwrap();
+        let positions = [0u64, 1, 2, 3, 4];
+        let lcp = [0u64, 127, 128, 16_383, 16_384];
+        spool
+            .append_run_projected(
+                &ctx,
+                0,
+                5,
+                &[1, 2, 3, 4, 5],
+                &[],
+                &positions,
+                Some(&lcp),
+                LeafBoundaryHint::default(),
+            )
+            .unwrap();
+        let info = spool.finish().unwrap().unwrap();
+        let raw = fs::read(info.lcp_path.as_ref().unwrap()).unwrap();
+        let mut at = 0usize;
+        let mut decoded = Vec::new();
+        while at < raw.len() {
+            let (v, used) = decode_gor_lcp_bytes(&raw[at..]).unwrap();
+            decoded.push(v);
+            at += used;
+        }
+        assert_eq!(decoded, lcp);
+        assert_eq!(at, raw.len());
+    }
+
+    #[test]
+    fn gor_v2_compact_spool_coalesces_and_boundary_lcp_matches_oracle() {
+        let q = vec![1u32, 2, 1, 2, 1, 2, 1, 3, 1, 2, 1, 0];
+        let n = q.len() as u64;
+        let (sa, lcp, pred) = naive_ordered_oracle(&q);
+        let split1 = (1..n as usize)
+            .find(|&r| lcp[r] > 0)
+            .expect("fixture needs a positive boundary LCP");
+        assert!(split1 > 1 && split1 + 1 < n as usize, "fixture splits {split1}");
+        let split2 = split1 + 1;
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = synthetic_projected_ctx(dir.path(), q.clone(), RecordProjection::SXI2);
+        let mut spool = FlatLayerSpool::new(&ctx, flat_spool_sym_bits(ctx.sigma)).unwrap();
+        let mut lcp_a = lcp[..split1].to_vec();
+        lcp_a[0] = 0;
+        let mut lcp_b = lcp[split1..split2].to_vec();
+        lcp_b[0] = 0;
+        let mut lcp_c = lcp[split2..].to_vec();
+        lcp_c[0] = 0;
+        build_projected_spool_run(
+            &ctx,
+            0,
+            &sa[..split1],
+            &pred[..split1],
+            &lcp_a,
+            vec![],
+            LeafBoundaryHint::default(),
+            &mut spool,
+        );
+        // Exact Normal-sibling structural hint: no Q read at this boundary.
+        build_projected_spool_run(
+            &ctx,
+            split1 as u64,
+            &sa[split1..split2],
+            &pred[split1..split2],
+            &lcp_b,
+            vec![],
+            LeafBoundaryHint { first_known: lcp[split1], first_exact: true },
+            &mut spool,
+        );
+        // Non-exact hint: the boundary is resolved once from the prior tail
+        // via lcp_q and materialized into the coalesced LCP column.
+        build_projected_spool_run(
+            &ctx,
+            split2 as u64,
+            &sa[split2..],
+            &pred[split2..],
+            &lcp_c,
+            vec![],
+            LeafBoundaryHint { first_known: 0, first_exact: false },
+            &mut spool,
+        );
+        let info = spool.finish().unwrap().unwrap();
+        assert!(info.compact);
+        assert_eq!(info.p_bits, gor_v2_pos_bits(n));
+        assert!(info.pos_path.is_some());
+        assert!(info.lcp_path.is_some());
+        assert!(info.prefix_path.is_none());
+        assert!(
+            !info.samp_path.exists(),
+            "GOR v2 must omit the SXI2 row-sample column"
+        );
+        // All three rank-adjacent leaves coalesced into one descriptor.
+        let mut desc = BufFileReader::open(&info.desc_path, 1024).unwrap();
+        let mut prev_end = 0u64;
+        let entry = read_spool_desc_entry_gor(&mut desc, &mut prev_end, info.p_w, true)
+            .unwrap()
+            .unwrap();
+        assert_eq!((entry.base, entry.len), (0, n));
+        assert_eq!(entry.first_p, sa[0]);
+        assert!(read_spool_desc_entry_gor(&mut desc, &mut prev_end, info.p_w, true)
+            .unwrap()
+            .is_none());
+        // The single non-exact intra-spool boundary paid exactly one lcp_q.
+        assert_eq!(ctx.lcp_counter_calls(), 1);
+        // Coalesced LCP column materializes the full exact oracle column.
+        let lbytes = fs::read(info.lcp_path.as_ref().unwrap()).unwrap();
+        let mut at = 0usize;
+        let mut got_lcp = Vec::new();
+        while at < lbytes.len() {
+            let (v, used) = decode_gor_lcp_bytes(&lbytes[at..]).unwrap();
+            got_lcp.push(v);
+            at += used;
+        }
+        assert_eq!(got_lcp, lcp);
+        assert_eq!(at, lbytes.len());
+
+        let mut sink = GorCollectSink::default();
+        let (_bwt, _samp, _counts, _digest) =
+            merge_projected_spools(dir.path(), &ctx, &[info], None, &mut sink).unwrap();
+        assert!(sink.finished);
+        assert_eq!(sink.rows.len() as u64, n);
+        for (r, row) in sink.rows.iter().enumerate() {
+            assert_eq!(row.rank, r as u64);
+            assert_eq!(row.p, sa[r]);
+            assert_eq!(row.lcp, lcp[r]);
+            assert_eq!(row.pred, pred[r]);
+        }
+        // Merge of a rank-0-starting coalesced run needs no descriptor lcp_q.
+        assert_eq!(ctx.lcp_counter_calls(), 1);
+    }
+
+    #[test]
+    fn gor_v2_projection_worker_and_range_invariance() {
+        use crate::symbol_boundary::byte_virtual_end_tape;
+        let raw = b"abracadabra!abracadabra?abracadabra";
+        let (tape, _) = byte_virtual_end_tape(raw, &[0, 12, 24], 255).unwrap();
+        let q = tape.index_order_tape();
+        let n = q.len() as u64;
+        let (oracle_p, oracle_lcp, oracle_pred) = naive_ordered_oracle(&q);
+        let arms = [
+            (1usize, 2u64, FlatOpts::default()),
+            (2, 1, FlatOpts::default()),
+            (4, 2, FlatOpts { part_bits: 1, part_max_rec: 4, single_parent_rec: 3 }),
+            (4, 4, FlatOpts { part_bits: 2, part_max_rec: 8, single_parent_rec: 4 }),
+        ];
+        let mut reference: Option<(Vec<OrderedRow>, Vec<u64>, [u8; 32])> = None;
+        for (workers, leaf_max, opts) in arms {
+            let mut sink = GorCollectSink::default();
+            let (_scratch, order) = run_gor_arm(
+                &tape,
+                workers,
+                leaf_max,
+                opts,
+                RecordProjection::SXI2,
+                Some(&mut sink),
+            );
+            assert!(sink.finished);
+            assert_eq!(sink.rows.len() as u64, n);
+            for (r, row) in sink.rows.iter().enumerate() {
+                assert_eq!(row.rank, r as u64);
+                assert_eq!(row.p, oracle_p[r], "p mismatch worker={workers} opts={opts:?}");
+                assert_eq!(row.lcp, oracle_lcp[r], "lcp mismatch worker={workers} opts={opts:?}");
+                assert_eq!(row.pred, oracle_pred[r], "pred mismatch worker={workers} opts={opts:?}");
+            }
+            let samples = streamed_sample_rows(&order);
+            if let Some((ref_rows, ref_samples, ref_digest)) = &reference {
+                assert_eq!(&sink.rows, ref_rows, "worker/range invariance rows");
+                assert_eq!(&samples, ref_samples, "worker/range invariance samples");
+                assert_eq!(&order.bwt_sha256, ref_digest, "worker/range invariance digest");
+            } else {
+                reference = Some((sink.rows.clone(), samples, order.bwt_sha256));
+            }
+        }
+    }
+
+    #[test]
+    fn gor_v2_compact_long_prefix_varint_matches_oracle_and_minimal_spool_pinned() {
+        use crate::symbol_boundary::token_virtual_end_tape;
+        let len = 140usize;
+        let pat: Vec<u32> = (0..len as u32).map(|i| 1 + (i % 3)).collect();
+        let doc_counts = vec![len as u32];
+        let (tape, _) = token_virtual_end_tape(&pat, &doc_counts).unwrap();
+        let q = tape.index_order_tape();
+        let n = q.len() as u64;
+        let (oracle_p, oracle_lcp, oracle_pred) = naive_ordered_oracle(&q);
+        let mut sink = GorCollectSink::default();
+        let (_scratch, order) = run_gor_arm(
+            &tape,
+            2,
+            2,
+            FlatOpts::default(),
+            RecordProjection::SXI2,
+            Some(&mut sink),
+        );
+        assert!(sink.finished);
+        assert_eq!(sink.rows.len() as u64, n);
+        for (r, row) in sink.rows.iter().enumerate() {
+            assert_eq!(row.rank, r as u64);
+            assert_eq!(row.p, oracle_p[r], "compact long residual p rank {r}");
+            assert_eq!(row.lcp, oracle_lcp[r], "compact long residual lcp rank {r}");
+            assert_eq!(row.pred, oracle_pred[r], "compact long residual pred rank {r}");
+        }
+        assert!(oracle_lcp.iter().any(|&v| v >= 128), "fixture must exercise long LCP varints");
+        assert!(order.stats.lcp_calls > 0);
+
+        // Minimal XSTK3 spool format regression: descriptor `(gap,len)`, 17-bit
+        // packed symbols and the u64 row-sample column stay byte-identical.
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = synthetic_s3_ctx_with(dir.path(), vec![1u32; 7], 7, vec![0, 7], vec![0], 4);
+        assert_eq!(ctx.projection, RecordProjection::XSTK3_MINIMAL);
+        let sym_bits = flat_spool_sym_bits(ctx.sigma);
+        assert_eq!(sym_bits, 17);
+        let syms = [100_279u32, 0, 65_536, 1, 100_278, 65_535, 100_279];
+        let mut spool = FlatLayerSpool::new(&ctx, sym_bits).unwrap();
+        spool.append_run(0, 3, &syms[..3], &[5]).unwrap();
+        spool.append_run(3, 4, &syms[3..], &[]).unwrap();
+        let info = spool.finish().unwrap().unwrap();
+        assert!(!info.compact);
+        assert!(info.pos_path.is_none());
+        assert!(info.lcp_path.is_none());
+        assert!(info.prefix_path.is_none());
+        assert_eq!(fs::read(&info.desc_path).unwrap(), vec![0x00, 0x07]);
+        assert_eq!(fs::read(&info.samp_path).unwrap(), 5u64.to_le_bytes().to_vec());
+        let raw = fs::read(&info.sym_path).unwrap();
+        assert_eq!(raw.len(), (syms.len() * sym_bits).div_ceil(8));
+        let mut expect = vec![0u8; raw.len()];
+        for (i, &s) in syms.iter().enumerate() {
+            for j in 0..sym_bits {
+                if (s as u64 >> j) & 1 != 0 {
+                    let bit = i * sym_bits + j;
+                    expect[bit / 8] |= 1u8 << (bit % 8);
+                }
+            }
+        }
+        assert_eq!(raw, expect, "minimal 17-bit continuous spool symbols");
     }
 }
