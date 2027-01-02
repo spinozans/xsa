@@ -22,7 +22,7 @@ prefix-radix expansion (S3)  offsets into the full suffix permutation
         |
         v
 ordered suffix/BWT/SA       one rank-ordered record stream: per-row
-records (GOR v1)             position, BWT predecessor, optional exact LCP
+records (GOR v1/v2)          position, BWT predecessor, optional exact LCP
         |                   and prefix columns
         +----> XSTK3 v3 adapter (token)  global C/wavelet/SA members
         +----> SXI2 v10 adapter (byte)   runs, chi, anchors, m20 trie
@@ -143,7 +143,7 @@ reflects the W14–W17 efficiency work:
   monotone occurrence cursors, precomputed successor sort keys, bounded
   inner sort pools, enforced leaf-window bounds.
 
-### 2.3 Ordered records (GOR v1)
+### 2.3 Ordered records (GOR v1 rows, GOR v2 compact SXI2 spool)
 
 The final rank-ordered merge hands records to an **`OrderedRecordSink`**
 (schema `xsa-ordered-record-v1`): one logical record per suffix rank with
@@ -151,9 +151,19 @@ The final rank-ordered merge hands records to an **`OrderedRecordSink`**
 exact adjacent `lcp` and/or a prefix-delta column. The minimal projection
 (`need_p = false, need_lcp = false, prefix_len = 0`) emits exactly the packed
 BWT, SA samples, counts and BWT digest, byte-identical to the historical
-emitter. Richer projections are what a byte/SXI2 serializer consumes
-(positions, LCP, and prefixes for run/chi/trie members) without ever reading
-the tape at random in rank order.
+emitter; its leaf-spool format is byte-identical as well. Richer projections
+are what a byte/SXI2 serializer consumes (positions, LCP, and prefixes for
+run/chi/trie members) without ever reading the tape at random in rank order.
+
+The SXI2 ordered projection (`RecordProjection::SXI2`: `need_p = true,
+need_lcp = true, prefix_len = 0`) uses the **GOR v2 compact leaf spool**:
+positions are bit-packed continuously at `ceil(log2 n)` bits/row, LCP values
+use canonical LEB128 varints with exact long-value escapes, row-sample and
+prefix columns are omitted (SA samples derive from the exact per-row
+positions), and rank-adjacent leaf runs coalesce into one descriptor whose
+intra-spool boundary LCPs are materialized from the prior leaf tail and
+structural hints. Logical `(p, lcp, pred)` rows and the
+`GorStreamValidator` rank/permutation/LCP coverage checks are unchanged.
 
 ### 2.4 S4 — wavelet/FM core
 
@@ -214,8 +224,10 @@ is forward-only: one reader, anything else refused by name. Format summary:
 The byte product path does not yet run on the generic S3 core, but the
 unification is designed, prototyped and integrated behind the sink interface:
 
-- **GOR v1 sink** with optional `pos`/`lcp`/`prefix` spool columns (exact
-  structural and boundary LCP); minimal XSTK3 projection byte-identical.
+- **GOR v1/v2 sink** with optional `pos`/`lcp`/`prefix` spool columns (exact
+  structural and boundary LCP); GOR v2 adds the compact SXI2 ordered spool
+  (bit-packed positions, canonical LEB128 LCP, coalesced descriptors, omitted
+  row-sample/prefix columns); minimal XSTK3 projection byte-identical.
 - **No-copy byte Q source** (`QSource::Raw`): the raw corpus file *is* the
   tape through a 512-byte code map and a bounded block cache — no second
   on-disk copy of the text. Disk-backed `ByteVirtualEnd` tape/DocumentTable
@@ -226,11 +238,14 @@ unification is designed, prototyped and integrated behind the sink interface:
   partitions do not change suffix order.
 
 **No byte product switch has been made.** The recorded blocker is disk: the
-byte-on-generic ordered spool projects to **~0.8–1.3 TB of scratch at 100 GB
-and ~10–17 TB at Pile scale**, against a ~3.5 TB Pile disk target. A compact
-projection is required before the byte product path moves onto the generic
-machine. The token path is unaffected (17/8 bits per spool row; ~3.80 TB peak
-scratch ledger at the 1 TB reference, with a physical 110% free-space check).
+GOR v2 compact SXI2 ordered spool projects to **~0.68 TB at 100 GB**
+(bit-packed positions + canonical varint LCP + byte symbols + coalesced
+descriptors; down from ~1.1 TB for the fixed-width GOR v1 spool) and
+**~9.5 TB at Pile scale**, still above the ~3.5 TB Pile disk target. GOR v2
+is therefore **not Pile-fit**; streaming SXI2 fragments remain the next stage
+before the byte product path moves onto the generic machine. The token path
+is unaffected (17/8 bits per spool row; ~3.80 TB peak scratch ledger at the
+1 TB reference, with a physical 110% free-space check).
 
 ## 6. Invariants every change is held to
 
