@@ -808,22 +808,6 @@ impl OutStream {
     }
 }
 
-fn sha256_file_path(path: &Path) -> Result<(u64, [u8; 32])> {
-    let mut f = File::open(path).with_context(|| format!("open member source {}", path.display()))?;
-    let mut h = sha2::Sha256::new();
-    let mut buf = vec![0u8; 1 << 20];
-    let mut total = 0u64;
-    loop {
-        let n = f.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        h.update(&buf[..n]);
-        total += n as u64;
-    }
-    Ok((total, h.finalize().into()))
-}
-
 fn stream_file_into(out: &mut OutStream, path: &Path, expect_bytes: u64, expect_sha: &[u8; 32], what: &str) -> Result<()> {
     let mut f = File::open(path).with_context(|| format!("open member source {}", path.display()))?;
     let mut h = sha2::Sha256::new();
@@ -1112,16 +1096,26 @@ pub fn write_xstk3_file(
     let docs_bytes = 32 + tape.row_count() * 16;
     let c_bytes = make_c_table_member(&gi.c_table, tape.symbol_count);
     let c_sha = sha256_bytes(&c_bytes);
-    let (wavelet_file_bytes, wavelet_sha) = sha256_file_path(&gi.wavelet.path)?;
+    // The member digests were computed from the finished wavelet/samples
+    // scratch files during S4 (overlapped with decode/verify); verify the file
+    // extents here and re-verify every streamed byte against the digest in
+    // `stream_file_into` below (fail-closed, one serial hash pass avoided).
+    let wavelet_file_bytes = std::fs::metadata(&gi.wavelet.path)
+        .with_context(|| format!("open member source {}", gi.wavelet.path.display()))?
+        .len();
     ensure!(
         wavelet_file_bytes == gi.wavelet.bytes,
         "{R_WAVELET}: wavelet member file extent mismatch"
     );
-    let (samples_file_bytes, samples_sha) = sha256_file_path(&gi.samples.path)?;
+    let wavelet_sha = gi.wavelet_sha256;
+    let samples_file_bytes = std::fs::metadata(&gi.samples.path)
+        .with_context(|| format!("open member source {}", gi.samples.path.display()))?
+        .len();
     ensure!(
         samples_file_bytes == gi.samples.bytes,
         "{R_SA_SAMPLE}: SA samples member file extent mismatch"
     );
+    let samples_sha = gi.samples_sha256;
     let range_bytes = if gi.range_count > 0 {
         Some(make_range_dir_member(&gi.ranges, tape.symbol_count))
     } else {

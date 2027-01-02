@@ -15,10 +15,10 @@ rung (see [FORMATS.md](FORMATS.md) §3):
 
 | scale | wall | CPU-seconds / avg cores | max RSS | output bytes | notes |
 |---|---:|---:|---:|---:|---|
-| 100 MB | **19.44 s** | — | — | 62,090,824 | logical `06529f02…` |
-| 1 GB | **121.0 s** | — | — | 616,934,176 | logical `19674e31…` |
-| 10 GB | **1,274.4 s** | 12,235.2 s / ~9.6 | ~13.0 GB | 6,200,800,816 | user 11,132.9 s, sys 1,102.3 s, loadavg 46–52; logical `2238fa53…` |
-| 100 GB | **16,182 s** (4 h 30 m) | — | — | — | logical `8d2860f4…` — current-binary validation completed at the extraction |
+| 100 MB | **15.81 s** | 157.9 s / ~9.8 | 2.33 GB | 62,090,824 | W22; logical `06529f02…` |
+| 1 GB | **90.24 s** | 1,047.6 s / ~11.6 | 4.25 GB | 616,934,176 | W22; logical `19674e31…` |
+| 10 GB | **1,221.2 s** | 12,314.9 s / ~10.1 | ~13.0 GB | 6,200,800,816 | W22; user 11,068.5 s, sys 1,246.4 s, loadavg 40–44; logical `2238fa53…` |
+| 100 GB | **16,182 s** (4 h 30 m) | — | — | — | pre-W22 current-binary validation at the extraction; logical `8d2860f4…` |
 
 **100 GB status: validation completed at the extraction.** The pre-W13 100 GB
 rebuild that exists as a committed receipt (header/format checks pass,
@@ -40,6 +40,33 @@ Efficiency history at 10 GB (same corpus, exact pins at every step): W13-D
 parallel descriptor scans (W14-A), one-stage 17-bit radix + 17-bit spool +
 bitmap removal (W15-C), fused phase A/B and safe IO/leaf fixes (W15-A/B,
 W16-A), unification integration (W17).
+
+W22 (P0 execution-only instrumentation + safe P1 low-risk wins) held the
+exact pins at every rung. Stage breakdown measured at 10 GB (1,221.2 s wall;
+a repeat of the same stage path under the shared host measured 1,191.3 s,
+so wall remains load-confounded): tokenize 285.6 s (16 lanes; worker lane
+busy time 4,495.8 s, serial push_doc 39.3 s), S1 finish 19.3 s (overlapped
+sequence SHA 19.1 s, parallel Q.ids write 3.6 s, tape adoption 0.8 s), S3
+prelude 7.8 s (inverse/succ 0.9 s, occ index 6.9 s), 64 S3 layers (desc scan
+1.9 s, route 264.5 s, fused 482.3 s, stitch 0.1 s, leaf-sort sum 1,005.4 s
+across workers), S3 final merge 24.7 s (descriptor scan 7.3 s, merge 6.0 s,
+pipelined BWT hash active 15.7 s with 11.2 s tail, lazy spool FD cache
+capped at 128 FDs; process FD high-water 172), S4 77.8 s (wavelet 32.1 s,
+member validate 7.3 s, decode 25.7 s, verify 12.7 s, background member hash
+4.4 s), pack 11.1 s, open validation 11.1 s overlapped with the post-build
+bound-input rehash, and the remaining input-mutation/cleanup work.
+
+The safe P1 wins in W22: S1 condvar chain wakeups (`notify_one`, no
+thundering `notify_all`), parallel reverse `Q.ids` write and parallel
+Q-column boundary validation with exact chunk counts/final-symbol carries
+(bounded lanes capped at 32; the 100 GB-shaped 64-lane request charges
+16.47 GB <= 16 GiB credit), overlap of the S1 sequence SHA with Q.ids
+write/adoption, parallel rank-block fine-grained S3 final merge with a
+pipelined in-rank-order BWT digest and a bounded lazy spool FD cache
+(replacing the upfront 3*spools open), background wavelet/samples member
+digests overlapped with S4 decode/verify, reuse of the packed container's
+incremental `summary.file_sha256` instead of re-hashing the published
+output, and post-build bound-input rehash overlapped with open validation.
 
 ## 2. Byte SXI2 v10 product (for contrast)
 
@@ -106,7 +133,17 @@ or wall time. Admission control is physical:
   `TOKEN_SPACE_EXPANSION_RESIDENT` (S3/S4 charges),
   `TOKEN_BUILD_SCRATCH_CLEANUP` (post-pack retired files/bytes), and
   `TOKEN_BUILD_STATS` (actual wall, peak RSS, per-stage timings, cleanup
-  receipt). Every command reports wall and CPU cost.
+  receipt). W22 adds execution-only telemetry (never output bytes or logical
+  digest): `TOKEN_SPACE_EXPANSION_PRELUDE`, per-layer
+  `TOKEN_SPACE_EXPANSION_LAYER` (kind/depth/records/groups/blocks and
+  desc-scan/route/fused/stitch/leaf-sort timings), extended
+  `TOKEN_SPACE_EXPANSION_MERGE` (hash pipeline tail, lazy spool FD-cache
+  counters, FD high-water), S4 wavelet/validate/decode/verify/member-hash
+  timings in `TOKEN_BUILD_STATS`, S1 `TOKEN_BUILD_S1_STATS` /
+  `TOKEN_BUILD_S1_EMITTER` / `TOKEN_BUILD_S1_FINISH` subpass timings,
+  `TOKEN_BUILD_INPUT_CHECK`, an `execution_timing` journal record, and
+  `fd_high_water` in `TOKEN_BUILD_STATS`. Every command reports wall and CPU
+  cost.
 
 ## 4. The 1 TB reference (open items, not run)
 

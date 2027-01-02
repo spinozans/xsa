@@ -487,6 +487,21 @@ impl SymbolTape {
         q_column: PathBuf,
         spool: crate::bounded::DocsSpool,
     ) -> Result<Self> {
+        Self::from_bounded_with_policy_workers(alphabet, policy, q_column, spool, 1)
+    }
+
+    /// Adopt a disk-backed tape under an explicit boundary policy with a
+    /// worker dial for the Q-column boundary validation.  The parallel scan
+    /// reads disjoint symbol-aligned extents and reduces exact per-chunk
+    /// counts plus the final symbol; refusals choose the smallest offending
+    /// index deterministically, identical to the sequential scan.
+    pub fn from_bounded_with_policy_workers(
+        alphabet: Alphabet,
+        policy: BoundaryPolicy,
+        q_column: PathBuf,
+        spool: crate::bounded::DocsSpool,
+        workers: usize,
+    ) -> Result<Self> {
         match policy {
             BoundaryPolicy::TokenStructural { sep_id, term_id } => {
                 ensure!(
@@ -648,40 +663,134 @@ impl SymbolTape {
                         q_column.display()
                     );
                     let w = w as usize;
-                    let block_syms: u64 = 1 << 20;
-                    let mut raw = vec![0u8; block_syms as usize * w];
-                    let mut at = 0u64;
-                    let mut last = 0u64;
-                    while at < n {
-                        let take = (n - at).min(block_syms);
-                        read_at_full(&f, COL_HEADER + at * w as u64, &mut raw[..take as usize * w])?;
-                        for (i, chunk) in raw[..take as usize * w].chunks_exact(w).enumerate() {
-                            let mut v = 0u64;
-                            for (j, &b) in chunk.iter().enumerate() {
-                                v |= u64::from(b) << (8 * j);
+                    let read_last = || -> Result<u64> {
+                        let mut lb = [0u8; 8];
+                        read_at_full(&f, COL_HEADER + (n - 1) * w as u64, &mut lb[..w])?;
+                        let mut v = 0u64;
+                        for j in 0..w {
+                            v |= u64::from(lb[j]) << (8 * j);
+                        }
+                        Ok(v)
+                    };
+                    let pool = workers.clamp(1, 256);
+                    if pool <= 1 {
+                        let block_syms: u64 = 1 << 20;
+                        let mut raw = vec![0u8; block_syms as usize * w];
+                        let mut at = 0u64;
+                        let mut last = 0u64;
+                        while at < n {
+                            let take = (n - at).min(block_syms);
+                            read_at_full(&f, COL_HEADER + at * w as u64, &mut raw[..take as usize * w])?;
+                            for (i, chunk) in raw[..take as usize * w].chunks_exact(w).enumerate() {
+                                let mut v = 0u64;
+                                for (j, &b) in chunk.iter().enumerate() {
+                                    v |= u64::from(b) << (8 * j);
+                                }
+                                let idx = at + i as u64;
+                                last = v;
+                                if v == u64::from(end_id) {
+                                    ensure!(
+                                        idx + 1 == n,
+                                        "TOKEN_INDEX_VIRTUAL_END_POLICY_INVALID: virtual END must be the single final Q symbol"
+                                    );
+                                    ends += 1;
+                                } else {
+                                    ensure!(
+                                        v >= u64::from(content_min) && v <= u64::from(content_max),
+                                        "TOKEN_INDEX_VIRTUAL_END_POLICY_INVALID: non-content symbol {v} in Q at {idx}"
+                                    );
+                                    content += 1;
+                                }
                             }
-                            let idx = at + i as u64;
-                            last = v;
-                            if v == u64::from(end_id) {
-                                ensure!(
-                                    idx + 1 == n,
-                                    "TOKEN_INDEX_VIRTUAL_END_POLICY_INVALID: virtual END must be the single final Q symbol"
-                                );
-                                ends += 1;
-                            } else {
-                                ensure!(
-                                    v >= u64::from(content_min) && v <= u64::from(content_max),
-                                    "TOKEN_INDEX_VIRTUAL_END_POLICY_INVALID: non-content symbol {v} in Q at {idx}"
-                                );
-                                content += 1;
+                            at += take;
+                        }
+                        ensure!(
+                            last == u64::from(end_id),
+                            "TOKEN_INDEX_VIRTUAL_END_POLICY_INVALID: Q must end with one virtual END"
+                        );
+                    } else {
+                        const VALIDATE_CHUNK_SYMS: u64 = 1 << 18;
+                        let jobs = n.div_ceil(VALIDATE_CHUNK_SYMS).max(1);
+                        let lanes = pool.min(jobs as usize);
+                        let next_job = std::sync::atomic::AtomicUsize::new(0);
+                        let errors: std::sync::Mutex<Vec<Option<anyhow::Error>>> =
+                            std::sync::Mutex::new((0..jobs as usize).map(|_| None).collect());
+                        let f_ref = &f;
+                        let next_ref = &next_job;
+                        let errors_ref = &errors;
+                        let pieces: Vec<(u64, u64)> = std::thread::scope(|sc| -> Result<Vec<(u64, u64)>> {
+                            let mut handles = Vec::with_capacity(lanes);
+                            for _ in 0..lanes {
+                                handles.push(sc.spawn(move || -> (u64, u64) {
+                                    let mut raw = Vec::new();
+                                    let mut ends = 0u64;
+                                    let mut content = 0u64;
+                                    loop {
+                                        let job = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                        if job >= jobs as usize {
+                                            break;
+                                        }
+                                        let start = (job as u64) * VALIDATE_CHUNK_SYMS;
+                                        let end = (start + VALIDATE_CHUNK_SYMS).min(n);
+                                        let cnt = end - start;
+                                        let res = (|| -> Result<()> {
+                                            raw.resize(cnt as usize * w, 0);
+                                            read_at_full(f_ref, COL_HEADER + start * w as u64, &mut raw)?;
+                                            for (i, chunk) in raw.chunks_exact(w).enumerate() {
+                                                let mut v = 0u64;
+                                                for (j, &b) in chunk.iter().enumerate() {
+                                                    v |= u64::from(b) << (8 * j);
+                                                }
+                                                let idx = start + i as u64;
+                                                if v == u64::from(end_id) {
+                                                    ensure!(
+                                                        idx + 1 == n,
+                                                        "TOKEN_INDEX_VIRTUAL_END_POLICY_INVALID: virtual END must be the single final Q symbol"
+                                                    );
+                                                    ends += 1;
+                                                } else {
+                                                    ensure!(
+                                                        v >= u64::from(content_min) && v <= u64::from(content_max),
+                                                        "TOKEN_INDEX_VIRTUAL_END_POLICY_INVALID: non-content symbol {v} in Q at {idx}"
+                                                    );
+                                                    content += 1;
+                                                }
+                                            }
+                                            Ok(())
+                                        })();
+                                        if let Err(e) = res {
+                                            errors_ref.lock().unwrap()[job] = Some(e);
+                                            break;
+                                        }
+                                    }
+                                    (ends, content)
+                                }));
+                            }
+                            let mut out = Vec::with_capacity(handles.len());
+                            for h in handles {
+                                out.push(h.join().map_err(|_| {
+                                    anyhow!("TOKEN_INDEX_GLOBAL_TABLE_INVALID: Q column validation worker panicked")
+                                })?);
+                            }
+                            Ok(out)
+                        })?;
+                        {
+                            let mut errs = errors.into_inner().unwrap();
+                            for e in errs.iter_mut() {
+                                if let Some(e) = e.take() {
+                                    return Err(e);
+                                }
                             }
                         }
-                        at += take;
+                        for (e, c) in pieces {
+                            ends += e;
+                            content += c;
+                        }
+                        ensure!(
+                            read_last()? == u64::from(end_id),
+                            "TOKEN_INDEX_VIRTUAL_END_POLICY_INVALID: Q must end with one virtual END"
+                        );
                     }
-                    ensure!(
-                        last == u64::from(end_id),
-                        "TOKEN_INDEX_VIRTUAL_END_POLICY_INVALID: Q must end with one virtual END"
-                    );
                 }
                 ensure!(
                     ends == 1 && content == token_count,
@@ -932,6 +1041,21 @@ pub fn write_q_ids_from_packed_with_term(
     k: u64,
     terminal: u32,
 ) -> Result<()> {
+    write_q_ids_from_packed_with_term_workers(path, tape, k, terminal, 1)
+}
+
+/// Parallel reverse `Q.ids` write with exact byte-offset boundaries: each
+/// chunk reads an immutable packed `S` range and writes its reversed symbols
+/// at the exact `XSCIDS01` output position with `pwrite`; the terminal symbol
+/// is written at `Q[n-1]`.  Bytes and fail-closed errors are identical to the
+/// sequential writer.
+pub fn write_q_ids_from_packed_with_term_workers(
+    path: &Path,
+    tape: &crate::bounded::PackedTape,
+    k: u64,
+    terminal: u32,
+    workers: usize,
+) -> Result<()> {
     let width = col_width_for(k.saturating_sub(1));
     let n = tape.n;
     ensure!(n >= 1, "TOKEN_INDEX_GLOBAL_TABLE_INVALID: tape too short for Q.ids");
@@ -940,28 +1064,135 @@ pub fn write_q_ids_from_packed_with_term(
     head[8..16].copy_from_slice(&n.to_le_bytes());
     head[16..24].copy_from_slice(&k.to_le_bytes());
     head[24..32].copy_from_slice(&(width as u64).to_le_bytes());
-    let mut f = File::create(path).with_context(|| format!("create {}", path.display()))?;
+    let total_bytes = COL_HEADER
+        .checked_add(
+            n.checked_mul(width as u64)
+                .ok_or_else(|| anyhow!("TOKEN_INDEX_GLOBAL_TABLE_INVALID: Q column extent overflow"))?,
+        )
+        .ok_or_else(|| anyhow!("TOKEN_INDEX_GLOBAL_TABLE_INVALID: Q column extent overflow"))?;
+    let pool = workers.clamp(1, 256);
+    if pool <= 1 || n <= 2 {
+        let mut f = File::create(path).with_context(|| format!("create {}", path.display()))?;
+        f.write_all(&head)?;
+        let mut buf: Vec<u8> = Vec::with_capacity(1 << 20);
+        let mut block: Vec<u32> = Vec::new();
+        // S positions [0, n-1); Q emits them in reverse, then the declared terminal.
+        let mut hi = n - 1;
+        while hi > 0 {
+            let take = hi.min(1 << 20);
+            let lo = hi - take;
+            tape.read_block(lo, take, &mut block)?;
+            for &s in block.iter().rev() {
+                write_packed(&mut buf, u64::from(s), width);
+                if buf.len() >= (1 << 20) {
+                    f.write_all(&buf)?;
+                    buf.clear();
+                }
+            }
+            hi = lo;
+        }
+        write_packed(&mut buf, u64::from(terminal), width);
+        f.write_all(&buf)?;
+        f.flush()?;
+        return Ok(());
+    }
+    let mut f = OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .read(true)
+        .write(true)
+        .open(path)
+        .with_context(|| format!("create {}", path.display()))?;
     f.write_all(&head)?;
-    let mut buf: Vec<u8> = Vec::with_capacity(1 << 20);
-    let mut block: Vec<u32> = Vec::new();
-    // S positions [0, n-1); Q emits them in reverse, then the declared terminal.
-    let mut hi = n - 1;
-    while hi > 0 {
-        let take = hi.min(1 << 20);
-        let lo = hi - take;
-        tape.read_block(lo, take, &mut block)?;
-        for &s in block.iter().rev() {
-            write_packed(&mut buf, u64::from(s), width);
-            if buf.len() >= (1 << 20) {
-                f.write_all(&buf)?;
-                buf.clear();
+    let mut term_buf: Vec<u8> = Vec::with_capacity(width as usize);
+    write_packed(&mut term_buf, u64::from(terminal), width);
+    {
+        let term_off = COL_HEADER
+            .checked_add(
+                (n - 1)
+                    .checked_mul(width as u64)
+                    .ok_or_else(|| anyhow!("TOKEN_INDEX_GLOBAL_TABLE_INVALID: Q column extent overflow"))?,
+            )
+            .ok_or_else(|| anyhow!("TOKEN_INDEX_GLOBAL_TABLE_INVALID: Q column extent overflow"))?;
+        f.write_all_at(&term_buf, term_off)?;
+    }
+    f.set_len(total_bytes)?;
+    const QIDS_CHUNK_SYMS: u64 = 1 << 18;
+    let s_syms = n - 1;
+    let jobs = s_syms.div_ceil(QIDS_CHUNK_SYMS).max(1);
+    let lanes = pool.min(jobs as usize);
+    let next_job = std::sync::atomic::AtomicUsize::new(0);
+    let errors: std::sync::Mutex<Vec<Option<anyhow::Error>>> =
+        std::sync::Mutex::new((0..jobs as usize).map(|_| None).collect());
+    let s_width = tape.width as usize;
+    let q_width = width as usize;
+    let outcome: Result<()> = std::thread::scope(|sc| -> Result<()> {
+        let mut handles = Vec::with_capacity(lanes);
+        for _ in 0..lanes {
+            let f_ref = &f;
+            let next_ref = &next_job;
+            let errors_ref = &errors;
+            handles.push(sc.spawn(move || {
+                let mut raw: Vec<u8> = Vec::new();
+                let mut out: Vec<u8> = Vec::new();
+                loop {
+                    let job = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if job >= jobs as usize {
+                        break;
+                    }
+                    let slo = (job as u64) * QIDS_CHUNK_SYMS;
+                    let shi = (slo + QIDS_CHUNK_SYMS).min(s_syms);
+                    let count = shi - slo;
+                    let res = (|| -> Result<()> {
+                        tape.read_raw_into(slo, count, &mut raw)?;
+                        out.clear();
+                        out.reserve(raw.len() / s_width * q_width);
+                        for chunk in raw.chunks_exact(s_width).rev() {
+                            let mut v = 0u64;
+                            for (j, &b) in chunk.iter().enumerate() {
+                                v |= u64::from(b) << (8 * j);
+                            }
+                            for j in 0..q_width {
+                                out.push(((v >> (8 * j)) & 0xff) as u8);
+                            }
+                        }
+                        // S[shi-1] is Q[n-1-shi] and S[slo] is Q[n-1-slo-1].
+                        let q_lo = (n - 1) - shi;
+                        let byte_off = COL_HEADER
+                            .checked_add(
+                                q_lo.checked_mul(width as u64).ok_or_else(|| {
+                                    anyhow!("TOKEN_INDEX_GLOBAL_TABLE_INVALID: Q column extent overflow")
+                                })?,
+                            )
+                            .ok_or_else(|| {
+                                anyhow!("TOKEN_INDEX_GLOBAL_TABLE_INVALID: Q column extent overflow")
+                            })?;
+                        f_ref.write_all_at(&out, byte_off)?;
+                        Ok(())
+                    })();
+                    if let Err(e) = res {
+                        errors_ref.lock().unwrap()[job] = Some(e);
+                        break;
+                    }
+                }
+            }));
+        }
+        for h in handles {
+            h.join().map_err(|_| {
+                anyhow!("TOKEN_INDEX_GLOBAL_TABLE_INVALID: Q.ids write worker panicked")
+            })?;
+        }
+        Ok(())
+    });
+    outcome?;
+    {
+        let mut errs = errors.into_inner().unwrap();
+        for e in errs.iter_mut() {
+            if let Some(e) = e.take() {
+                return Err(e);
             }
         }
-        hi = lo;
     }
-    write_packed(&mut buf, u64::from(terminal), width);
-    f.write_all(&buf)?;
-    f.flush()?;
     Ok(())
 }
 
@@ -1572,6 +1803,48 @@ impl RefineWs {
     }
 }
 
+/// Execution-only measurement of one S3-LAYERFLAT layer.
+#[derive(Clone, Debug, Default)]
+pub struct S3LayerTiming {
+    pub layer: u64,
+    pub kind: String,
+    pub depth: u64,
+    pub stage: u64,
+    pub records: u64,
+    pub groups: u64,
+    pub blocks: u64,
+    pub desc_scan_ms: f64,
+    pub route_ms: f64,
+    pub fused_ms: f64,
+    pub stitch_ms: f64,
+    pub leaf_sort_ms: f64,
+    pub leaf_runs: u64,
+    pub leaf_records: u64,
+    pub wall_ms: f64,
+    pub fd_high_water: u64,
+}
+
+/// Execution-only S3 layer/final-merge phase summary.
+#[derive(Clone, Debug, Default)]
+pub struct S3PhaseSummary {
+    pub layer_count: u64,
+    pub desc_scan_ms: f64,
+    pub route_ms: f64,
+    pub fused_ms: f64,
+    pub stitch_ms: f64,
+    pub leaf_sort_ms: f64,
+    pub layers: Vec<S3LayerTiming>,
+    pub merge_blocks: u64,
+    pub merge_spools: u64,
+    pub merge_states: u64,
+    pub merge_scan_ms: f64,
+    pub merge_ms: f64,
+    pub merge_digest_ms: f64,
+    pub merge_hash_tail_ms: f64,
+    pub merge_wall_ms: f64,
+    pub fd_high_water: u64,
+}
+
 #[derive(Clone, Debug)]
 pub struct ExpansionStats {
     pub pfp_levels: u64,
@@ -1592,6 +1865,19 @@ pub struct ExpansionStats {
     /// optional GOR projection (zero on the minimal XSTK3 projection).
     pub lcp_calls: u64,
     pub lcp_bytes: u64,
+    /// Execution-only S3 prelude and per-layer/final-merge timings.
+    pub s3_prelude_ms: f64,
+    pub s3_inverse_succ_ms: f64,
+    pub s3_occ_index_ms: f64,
+    pub s3_setup_ms: f64,
+    pub s3: S3PhaseSummary,
+    /// Execution-only S4 subpass timings (wavelet build, wavelet member
+    /// validation, inverse decode, decoded-BWT verification, background
+    /// member hashing).
+    pub s4_wavelet_validate_ms: f64,
+    pub s4_verify_ms: f64,
+    pub s4_member_hash_ms: f64,
+    pub fd_high_water: u64,
 }
 
 /// Expand the level-1 PFP parse/typemeta/lifted-inverse into the full global
@@ -1840,6 +2126,15 @@ pub fn expand_owned_offsets(
         s4_lf_ms: 0.0,
         lcp_calls: 0,
         lcp_bytes: 0,
+        s3_prelude_ms: 0.0,
+        s3_inverse_succ_ms: 0.0,
+        s3_occ_index_ms: 0.0,
+        s3_setup_ms: 0.0,
+        s3: S3PhaseSummary::default(),
+        s4_wavelet_validate_ms: 0.0,
+        s4_verify_ms: 0.0,
+        s4_member_hash_ms: 0.0,
+        fd_high_water: 0,
     };
     Ok((order, stats))
 }
@@ -3382,6 +3677,12 @@ fn s4_popcount_bits(pk: &[u8], start: usize, end: usize) -> u64 {
 /// rank blocks and the permuted next-level BWT to disjoint stripe offsets.
 /// Member bytes, range carry digests and every exactness refusal are unchanged
 /// from the single-threaded kernel.
+#[derive(Clone, Copy, Debug, Default)]
+struct WaveletBuildTimings {
+    build_ms: f64,
+    validate_ms: f64,
+}
+
 fn build_wavelet_streaming(
     bwt: PackedTape,
     alphabet: Alphabet,
@@ -3390,9 +3691,20 @@ fn build_wavelet_streaming(
     out_path: &Path,
     c_table: &[u64],
     workers: usize,
-) -> Result<(WaveletFileRef, Vec<[u8; 32]>, u64)> {
+) -> Result<(WaveletFileRef, Vec<[u8; 32]>, u64, WaveletBuildTimings)> {
     let stripe_syms = s4_default_stripe_syms(bwt.n, workers);
-    build_wavelet_streaming_impl(bwt, alphabet, ranges, s4dir, out_path, c_table, stripe_syms)
+    let mut timings = WaveletBuildTimings::default();
+    let (wref, carry, chunks) = build_wavelet_streaming_impl_timed(
+        bwt,
+        alphabet,
+        ranges,
+        s4dir,
+        out_path,
+        c_table,
+        stripe_syms,
+        &mut timings,
+    )?;
+    Ok((wref, carry, chunks, timings))
 }
 
 fn build_wavelet_streaming_impl(
@@ -3404,6 +3716,30 @@ fn build_wavelet_streaming_impl(
     c_table: &[u64],
     stripe_syms: u64,
 ) -> Result<(WaveletFileRef, Vec<[u8; 32]>, u64)> {
+    let mut timings = WaveletBuildTimings::default();
+    build_wavelet_streaming_impl_timed(
+        bwt,
+        alphabet,
+        ranges,
+        s4dir,
+        out_path,
+        c_table,
+        stripe_syms,
+        &mut timings,
+    )
+}
+
+fn build_wavelet_streaming_impl_timed(
+    bwt: PackedTape,
+    alphabet: Alphabet,
+    ranges: &[(u64, u64)],
+    s4dir: &Path,
+    out_path: &Path,
+    c_table: &[u64],
+    stripe_syms: u64,
+    timings: &mut WaveletBuildTimings,
+) -> Result<(WaveletFileRef, Vec<[u8; 32]>, u64)> {
+    let t_build = Instant::now();
     let n = bwt.n;
     ensure!(n > 0, "TOKEN_INDEX_WAVELET_INVALID: empty/invalid BWT length");
     ensure!(!ranges.is_empty(), "TOKEN_INDEX_WAVELET_INVALID: execution ranges empty");
@@ -3806,7 +4142,10 @@ fn build_wavelet_streaming_impl(
             "TOKEN_INDEX_C_TABLE_MISMATCH: wavelet histogram total != symbol_count"
         );
     }
+    timings.build_ms = t_build.elapsed().as_secs_f64() * 1e3;
+    let t_validate = Instant::now();
     validate_wavelet_member_file(out_path, n, alphabet.sigma, levels as u32)?;
+    timings.validate_ms = t_validate.elapsed().as_secs_f64() * 1e3;
     // Range carry digests (identical definition to the in-memory reference).
     let mut carry_digests = vec![[0u8; 32]; n_ranges];
     for c in 0..n_ranges {
@@ -4306,6 +4645,14 @@ const S3_FLAT_MERGE_READ_SYMS: usize = 8 * 1024;
 const S3_FLAT_MERGE_OUT_SYMS: usize = 32 * 1024;
 const S3_FLAT_MERGE_SAMP_BUF_BYTES: usize = 64 * 1024;
 const S3_FLAT_MAX_LAYERS: u64 = 640;
+/// Fine-grained rank blocks for the final spool merge: small blocks let the
+/// pipelined sequential BWT digest follow completed blocks in rank order
+/// while merge workers run, and the lazy FD cache bounds open descriptors.
+const S3_FLAT_MERGE_MAX_BLOCKS: usize = 256;
+const S3_FLAT_MERGE_BLOCKS_PER_WORKER: usize = 4;
+/// Maximum simultaneously cached spool file descriptors in the parallel
+/// final merge (replaces the 3*spools upfront open that hit EMFILE).
+const S3_FLAT_SPOOL_FD_CACHE_MAX: usize = 128;
 const S3_FLAT_SPOOL_MERGE_READER_BYTES: u64 = (S3_FLAT_SPOOL_MERGE_BUF as u64) + 128;
 const S3_FLAT_SPOOL_MERGE_PER_WORKER_BYTES: u64 =
     S3_FLAT_MAX_LAYERS * 3 * S3_FLAT_SPOOL_MERGE_READER_BYTES;
@@ -4910,6 +5257,10 @@ struct S3Ctx {
     /// fetched through the bounded source; no random-page counter claim).
     lcp_calls: AtomicU64,
     lcp_bytes: AtomicU64,
+    /// Execution-only per-layer leaf sort timing/counters (summed across
+    /// parallel fused blocks; no ordering or output effect).
+    leaf_sort_ns: AtomicU64,
+    leaf_groups: AtomicU64,
 }
 
 impl S3Ctx {
@@ -4963,6 +5314,20 @@ impl S3Ctx {
     }
     fn lcp_counter_bytes(&self) -> u64 {
         self.lcp_bytes.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    fn note_leaf_sort_ns(&self, ns: u64) {
+        self.leaf_sort_ns
+            .fetch_add(ns, std::sync::atomic::Ordering::Relaxed);
+    }
+    fn leaf_sort_ns(&self) -> u64 {
+        self.leaf_sort_ns.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    fn note_leaf_sort_call(&self) {
+        self.leaf_groups
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    fn leaf_group_count(&self) -> u64 {
+        self.leaf_groups.load(std::sync::atomic::Ordering::Relaxed)
     }
     /// Exact total-order comparator on two owned-window positions through the
     /// bounded Q reader.  `start` is a prefix depth already known equal for
@@ -8176,6 +8541,7 @@ fn flat_leaf_multi(
             "TOKEN_INDEX_C_TABLE_MISMATCH: BWT symbol outside alphabet"
         );
     }
+    let t_leaf_sort = Instant::now();
     // Leaf groups arrive in ascending position order; resolve occurrences
     // monotonically from one occurrence-prefix cursor and precompute each
     // slot's successor rank once (sequential forward `succ` reads) instead of
@@ -8258,6 +8624,7 @@ fn flat_leaf_multi(
             sort_leaf(kind, &mut slots, ctx, &view, &mut ws, lcp_opt)?;
         }
     }
+    ctx.note_leaf_sort_ns(t_leaf_sort.elapsed().as_nanos() as u64);
     let mut out_pos = Vec::with_capacity(len);
     let mut out_syms = Vec::with_capacity(len);
     for &s in &slots {
@@ -8316,6 +8683,7 @@ fn flat_leaf_multi(
     *leaf_total = leaf_total.checked_add(len as u64).ok_or_else(|| {
         anyhow!("TOKEN_SPACE_EXPANSION_ORDER_INVALID: leaf count overflow")
     })?;
+    ctx.note_leaf_sort_call();
     Ok(())
 }
 
@@ -10154,6 +10522,7 @@ struct FlatEngineState<'a> {
     queue: VecDeque<RunKind>,
     spools: Vec<FlatSpoolInfo>,
     leaf_total: u64,
+    phase: S3PhaseSummary,
 }
 
 impl<'a> FlatEngineState<'a> {
@@ -10173,6 +10542,7 @@ impl<'a> FlatEngineState<'a> {
             queue,
             spools: Vec::new(),
             leaf_total: 0,
+            phase: S3PhaseSummary::default(),
         })
     }
     fn ensure_active(&mut self, kind: &RunKind) -> Result<()> {
@@ -10185,6 +10555,14 @@ impl<'a> FlatEngineState<'a> {
     }
 
     fn process_layer(&mut self, kind: &RunKind) -> Result<()> {
+        let t_layer = Instant::now();
+        let (kind_name, kind_depth, kind_stage) = match kind {
+            RunKind::Normal { depth } => ("Normal", *depth, 0u64),
+            RunKind::Eof { stage, depth } => ("Eof", *depth, u64::from(*stage)),
+            RunKind::Emit { depth } => ("Emit", *depth, 0u64),
+        };
+        let leaf_sort_ns_before = self.ctx.leaf_sort_ns();
+        let leaf_groups_before = self.ctx.leaf_group_count();
         let layer = self.active.remove(kind).ok_or_else(|| {
             anyhow!("TOKEN_SPACE_EXPANSION_ORDER_INVALID: missing queued active layer")
         })?;
@@ -10199,7 +10577,9 @@ impl<'a> FlatEngineState<'a> {
         // the single fused grouping/emission pass, so each worker block owns
         // its route file and outputs and no phase-A barrier exists between
         // grouping and emission.
+        let t_desc = Instant::now();
         let desc_bounds = flat_scan_desc_partitions(&layer, parts_alloc, shift, groups)?;
+        let desc_scan_ms = t_desc.elapsed().as_secs_f64() * 1e3;
         let mut desc_total = 0u64;
         let mut parts: Vec<FlatPartInfo> = Vec::new();
         for k in 0..parts_alloc {
@@ -10254,6 +10634,7 @@ impl<'a> FlatEngineState<'a> {
         let block_lanes = self.ctx.workers.max(1).min(S3_FLAT_MAX_BLOCKS);
         let block_ranges =
             flat_split_part_blocks_weighted(&parts, &part_weights, block_lanes);
+        let t_route = Instant::now();
         let mut sweep = self.route_sweep(
             kind,
             &layer,
@@ -10262,6 +10643,7 @@ impl<'a> FlatEngineState<'a> {
             &desc_bounds.counts,
             &block_ranges,
         )?;
+        let route_ms = t_route.elapsed().as_secs_f64() * 1e3;
         ensure!(
             sweep.heads.len() == parts_alloc
                 && sweep.pblocks.len() == parts_alloc
@@ -10280,6 +10662,7 @@ impl<'a> FlatEngineState<'a> {
             .iter()
             .map(|p| open_chunk_file(p).map(Arc::new))
             .collect::<Result<Vec<_>>>()?;
+        crate::bounded::note_fd_high_water();
         let route_gid_bits = shift as usize;
         for (k, part) in parts.iter_mut().enumerate() {
             let head = sweep.heads[k];
@@ -10300,6 +10683,7 @@ impl<'a> FlatEngineState<'a> {
             .div_ceil(self.ctx.workers.max(1) as u64)
             .max(1);
         let kinds = flat_child_kind_candidates(kind, self.ctx.sigma, self.succ_bytes)?;
+        let t_fused = Instant::now();
         let results: Vec<FlatFusedBlockResult> =
             std::thread::scope(|sc| -> Result<Vec<FlatFusedBlockResult>> {
                 let mut handles = Vec::with_capacity(block_ranges.len());
@@ -10345,6 +10729,8 @@ impl<'a> FlatEngineState<'a> {
                 }
                 Ok(out)
             })?;
+        let fused_ms = t_fused.elapsed().as_secs_f64() * 1e3;
+        let t_stitch = Instant::now();
         ensure!(
             results.len() == block_ranges.len(),
             "TOKEN_SPACE_EXPANSION_ORDER_INVALID: fused phase block result count {} != {}",
@@ -10551,6 +10937,63 @@ impl<'a> FlatEngineState<'a> {
         for p in &route_paths {
             let _ = fs::remove_file(p.as_path());
         }
+        let stitch_ms = t_stitch.elapsed().as_secs_f64() * 1e3;
+        let leaf_sort_ms = self
+            .ctx
+            .leaf_sort_ns()
+            .saturating_sub(leaf_sort_ns_before) as f64
+            / 1e6;
+        let leaf_runs = self
+            .ctx
+            .leaf_group_count()
+            .saturating_sub(leaf_groups_before);
+        let leaf_records = layer_leaf_total;
+        let wall_ms = t_layer.elapsed().as_secs_f64() * 1e3;
+        let fd_high_water = crate::bounded::note_fd_high_water();
+        let layer_no = self.phase.layer_count + 1;
+        eprintln!(
+            "TOKEN_SPACE_EXPANSION_LAYER layer={} kind={} depth={} stage={} records={} groups={} blocks={} desc_scan_ms={:.3} route_ms={:.3} fused_ms={:.3} stitch_ms={:.3} leaf_sort_ms={:.3} leaf_runs={} leaf_records={} wall_ms={:.3} fd_high_water={}",
+            layer_no,
+            kind_name,
+            kind_depth,
+            kind_stage,
+            layer.records,
+            layer.groups,
+            block_ranges.len(),
+            desc_scan_ms,
+            route_ms,
+            fused_ms,
+            stitch_ms,
+            leaf_sort_ms,
+            leaf_runs,
+            leaf_records,
+            wall_ms,
+            fd_high_water,
+        );
+        self.phase.layer_count = layer_no;
+        self.phase.desc_scan_ms += desc_scan_ms;
+        self.phase.route_ms += route_ms;
+        self.phase.fused_ms += fused_ms;
+        self.phase.stitch_ms += stitch_ms;
+        self.phase.leaf_sort_ms += leaf_sort_ms;
+        self.phase.layers.push(S3LayerTiming {
+            layer: layer_no,
+            kind: kind_name.to_string(),
+            depth: kind_depth,
+            stage: kind_stage,
+            records: layer.records,
+            groups: layer.groups,
+            blocks: block_ranges.len() as u64,
+            desc_scan_ms,
+            route_ms,
+            fused_ms,
+            stitch_ms,
+            leaf_sort_ms,
+            leaf_runs,
+            leaf_records,
+            wall_ms,
+            fd_high_water,
+        });
         Ok(())
     }
 
@@ -11111,11 +11554,108 @@ fn read_spool_desc_entry_gor<R: SpoolStreamReader>(
     }))
 }
 
-/// Positional buffered reader over a shared `Arc<File>` (`pread`), so every
-/// parallel rank block can read its slice of a spool via one process-wide file
-/// descriptor without per-block descriptors or shared seek state.
-struct SharedBufReader {
-    f: Arc<File>,
+/// Bounded lazy open-FD cache for the final spool merge.  Files are opened on
+/// demand and least-recently-used entries are evicted once `max_open` handles
+/// are live; readers re-acquire on the next refill, so the process never opens
+/// `3 * spools` descriptors upfront (W17 EMFILE mode).  Cache hits/misses and
+/// the peak cached count are execution-only telemetry.
+struct SpoolFileCache {
+    inner: std::sync::Mutex<SpoolFileCacheInner>,
+    /// `[desc, sym, samp]` paths per spool.
+    paths: Vec<[PathBuf; 3]>,
+    max_open: usize,
+}
+
+#[derive(Default)]
+struct SpoolFileCacheInner {
+    entries: std::collections::HashMap<(usize, u8), (Arc<File>, u64)>,
+    tick: u64,
+    opens: u64,
+    evictions: u64,
+    peak: u64,
+}
+
+impl SpoolFileCache {
+    fn new(spools: &[FlatSpoolInfo], max_open: usize) -> Self {
+        Self {
+            inner: std::sync::Mutex::new(SpoolFileCacheInner::default()),
+            paths: spools
+                .iter()
+                .map(|i| [i.desc_path.clone(), i.sym_path.clone(), i.samp_path.clone()])
+                .collect(),
+            max_open: max_open.max(4),
+        }
+    }
+    fn file(&self, spool: usize, kind: u8) -> Result<Arc<File>> {
+        let key = (spool, kind);
+        {
+            let mut inner = self.inner.lock().unwrap();
+            inner.tick += 1;
+            let tick = inner.tick;
+            if let Some(e) = inner.entries.get_mut(&key) {
+                e.1 = tick;
+                return Ok(e.0.clone());
+            }
+        }
+        let path = self
+            .paths
+            .get(spool)
+            .and_then(|p| p.get(kind as usize))
+            .ok_or_else(|| {
+                anyhow!("TOKEN_SPACE_EXPANSION_ORDER_INVALID: leaf spool cache key outside spools")
+            })?;
+        let f = Arc::new(
+            File::open(path).with_context(|| format!("open {}", path.display()))?,
+        );
+        let note;
+        {
+            let mut inner = self.inner.lock().unwrap();
+            inner.tick += 1;
+            let tick = inner.tick;
+            if let Some(e) = inner.entries.get_mut(&key) {
+                e.1 = tick;
+                return Ok(e.0.clone());
+            }
+            while inner.entries.len() >= self.max_open {
+                let evict = inner
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, (_, tick))| *tick)
+                    .map(|(k, _)| *k);
+                if let Some(k) = evict {
+                    inner.entries.remove(&k);
+                    inner.evictions += 1;
+                } else {
+                    break;
+                }
+            }
+            inner.entries.insert(key, (f.clone(), tick));
+            inner.opens += 1;
+            inner.peak = inner.peak.max(inner.entries.len() as u64);
+            note = inner.opens % 32 == 0;
+        }
+        if note {
+            crate::bounded::note_fd_high_water();
+        }
+        Ok(f)
+    }
+    fn read_at(&self, spool: usize, kind: u8, buf: &mut [u8], off: u64) -> Result<usize> {
+        let f = self.file(spool, kind)?;
+        Ok(f.read_at(buf, off)?)
+    }
+    fn stats(&self) -> (u64, u64, u64) {
+        let inner = self.inner.lock().unwrap();
+        (inner.opens, inner.evictions, inner.peak)
+    }
+}
+
+/// Positional buffered reader over a lazy shared spool cache (`pread`): every
+/// parallel rank block reads its slice through the bounded cache without
+/// holding a descriptor for the reader's whole lifetime.
+struct SharedBufReader<'a> {
+    cache: &'a SpoolFileCache,
+    spool: usize,
+    kind: u8,
     next_off: u64,
     buf: Vec<u8>,
     bpos: usize,
@@ -11123,10 +11663,18 @@ struct SharedBufReader {
     eof: bool,
 }
 
-impl SharedBufReader {
-    fn new(f: Arc<File>, start: u64, cap: usize) -> Self {
+impl<'a> SharedBufReader<'a> {
+    fn new(
+        cache: &'a SpoolFileCache,
+        spool: usize,
+        kind: u8,
+        start: u64,
+        cap: usize,
+    ) -> Self {
         Self {
-            f,
+            cache,
+            spool,
+            kind,
             next_off: start,
             buf: vec![0u8; cap.max(1)],
             bpos: 0,
@@ -11138,7 +11686,9 @@ impl SharedBufReader {
         if self.eof {
             return Ok(false);
         }
-        let n = self.f.read_at(&mut self.buf, self.next_off)?;
+        let n = self
+            .cache
+            .read_at(self.spool, self.kind, &mut self.buf, self.next_off)?;
         if n == 0 {
             self.eof = true;
             self.bpos = 0;
@@ -11217,7 +11767,7 @@ impl SharedBufReader {
     }
 }
 
-impl SpoolStreamReader for SharedBufReader {
+impl SpoolStreamReader for SharedBufReader<'_> {
     fn spool_byte_opt(&mut self) -> Result<Option<u8>> {
         self.read_byte_opt()
     }
@@ -11253,7 +11803,7 @@ impl SpoolBitSource for BufFileReader {
     }
 }
 
-impl SpoolBitSource for SharedBufReader {
+impl SpoolBitSource for SharedBufReader<'_> {
     fn next_spool_bit_byte(&mut self) -> Result<Option<u8>> {
         self.read_byte_opt()
     }
@@ -11358,10 +11908,10 @@ struct FlatSpoolSerialMergeState {
     cur: Option<(u64, u64)>,
 }
 
-struct FlatSpoolBlockMergeState {
-    desc: SharedBufReader,
-    sym: SpoolBitReader<SharedBufReader>,
-    samp: SharedBufReader,
+struct FlatSpoolBlockMergeState<'a> {
+    desc: SharedBufReader<'a>,
+    sym: SpoolBitReader<SharedBufReader<'a>>,
+    samp: SharedBufReader<'a>,
     sym_bits: usize,
     prev_end: u64,
     cur: Option<(u64, u64)>,
@@ -11507,61 +12057,85 @@ fn flat_merge_flush_samples(
     Ok(())
 }
 
-/// Exact sequential digest over the written rank-ordered packed BWT extent,
-/// fed as the same little-endian `u32` symbol stream as the serial merge.
-fn flat_hash_bwt_file(
-    bwt_path: &Path,
+/// Exact sequential digest over a packed-BWT rank range `[lo, hi)`, fed as
+/// the same little-endian `u32` symbol stream as the serial merge.
+fn flat_hash_bwt_range(
+    f: &File,
     width: usize,
-    n: u64,
+    lo: u64,
+    hi: u64,
     bwt_hasher: &mut Sha256,
-    bwt_hash_buf: &mut Vec<u8>,
+    hash_buf: &mut Vec<u8>,
+    raw: &mut Vec<u8>,
 ) -> Result<()> {
     ensure!(
         (1..=8).contains(&width),
         "TOKEN_INDEX_GLOBAL_TABLE_INVALID: packed symbol width {width}"
     );
-    bwt_hash_buf.clear();
-    let f = File::open(bwt_path).with_context(|| format!("open {}", bwt_path.display()))?;
     let chunk_syms = ((1usize << 20) / width).max(1);
-    let mut raw = vec![0u8; chunk_syms * width];
-    let mut at = 0u64;
-    while at < n {
-        let take = (n - at).min(chunk_syms as u64) as usize;
+    if raw.len() < chunk_syms * width {
+        raw.resize(chunk_syms * width, 0);
+    }
+    let mut at = lo;
+    while at < hi {
+        let take = (hi - at).min(chunk_syms as u64) as usize;
         let bytes = take * width;
         let byte_off = PACKED_HEADER_BYTES
             .checked_add(at.checked_mul(width as u64).ok_or_else(|| {
                 anyhow!("TOKEN_SPACE_EXPANSION_ORDER_INVALID: emitted rank overflow")
             })?)
             .ok_or_else(|| anyhow!("TOKEN_SPACE_EXPANSION_ORDER_INVALID: emitted rank overflow"))?;
-        read_at_full(&f, byte_off, &mut raw[..bytes])?;
+        read_at_full(f, byte_off, &mut raw[..bytes])?;
         for i in 0..take {
             let sym = read_packed_at(&raw[..bytes], i * width, width) as u32;
-            bwt_hash_buf.extend_from_slice(&sym.to_le_bytes());
+            hash_buf.extend_from_slice(&sym.to_le_bytes());
         }
-        if bwt_hash_buf.len() >= (1 << 20) {
-            bwt_hasher.update(&bwt_hash_buf[..]);
-            bwt_hash_buf.clear();
+        if hash_buf.len() >= (1 << 20) {
+            bwt_hasher.update(&hash_buf[..]);
+            hash_buf.clear();
         }
         at += take as u64;
     }
-    if !bwt_hash_buf.is_empty() {
-        bwt_hasher.update(&bwt_hash_buf[..]);
-        bwt_hash_buf.clear();
+    if !hash_buf.is_empty() {
+        bwt_hasher.update(&hash_buf[..]);
+        hash_buf.clear();
     }
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct FlatHashStats {
+    hash_ms: f64,
+    wait_ms: f64,
+}
+
+/// Execution-only final merge timing/FD telemetry.
+#[derive(Clone, Copy, Debug, Default)]
+struct FlatMergeTiming {
+    blocks: u64,
+    spools: u64,
+    states: u64,
+    scan_ms: f64,
+    merge_ms: f64,
+    digest_ms: f64,
+    hash_tail_ms: f64,
+    wall_ms: f64,
+    fd_high_water: u64,
+    fd_cache_opens: u64,
+    fd_cache_evictions: u64,
+    fd_cache_peak_open: u64,
+}
+
 /// One rank block worker: merges the spool runs intersecting `[lo, hi)` in
 /// exact ascending rank order, writing packed BWT bytes and SA samples at
-/// global offsets and returning this block's symbol counts.
+/// global offsets and accumulating this block's symbol counts directly into
+/// the worker-local count vector.
 #[allow(clippy::too_many_arguments)]
 fn flat_emit_spool_block(
     n: u64,
     sigma: u32,
     spools: &[FlatSpoolInfo],
-    desc_files: &[Arc<File>],
-    sym_files: &[Arc<File>],
-    samp_files: &[Arc<File>],
+    cache: &SpoolFileCache,
     starts: &[FlatSpoolMergeStart],
     lo: u64,
     hi: u64,
@@ -11569,19 +12143,23 @@ fn flat_emit_spool_block(
     bwt_width: usize,
     samples_file: &File,
     samples_start: u64,
-) -> Result<Vec<u64>> {
+    counts: &mut [u64],
+) -> Result<()> {
     let bwt_f = OpenOptions::new()
         .read(true)
         .write(true)
         .open(bwt_path)
         .with_context(|| format!("open {}", bwt_path.display()))?;
-    let mut states: Vec<FlatSpoolBlockMergeState> = Vec::with_capacity(starts.len());
+    crate::bounded::note_fd_high_water();
+    let mut states: Vec<FlatSpoolBlockMergeState<'_>> = Vec::with_capacity(starts.len());
     let mut heap: std::collections::BinaryHeap<std::cmp::Reverse<(u64, usize)>> =
         std::collections::BinaryHeap::new();
     for (idx, s) in starts.iter().enumerate() {
         let info = &spools[s.spool];
         let mut desc = SharedBufReader::new(
-            desc_files[s.spool].clone(),
+            cache,
+            s.spool,
+            0,
             s.desc_off,
             S3_FLAT_SPOOL_MERGE_BUF,
         );
@@ -11592,14 +12170,18 @@ fn flat_emit_spool_block(
         let sym_byte_off = s.sym_bit_off / 8;
         let sym_rem_bits = (s.sym_bit_off % 8) as u32;
         let sym = SharedBufReader::new(
-            sym_files[s.spool].clone(),
+            cache,
+            s.spool,
+            1,
             sym_byte_off,
             S3_FLAT_SPOOL_MERGE_BUF,
         );
         let mut sym = SpoolBitReader::new(sym);
         sym.discard_bits(u64::from(sym_rem_bits))?;
         let samp = SharedBufReader::new(
-            samp_files[s.spool].clone(),
+            cache,
+            s.spool,
+            2,
             s.samp_off,
             S3_FLAT_SPOOL_MERGE_BUF,
         );
@@ -11613,7 +12195,6 @@ fn flat_emit_spool_block(
         });
         heap.push(std::cmp::Reverse((base, idx)));
     }
-    let mut counts = vec![0u64; sigma as usize];
     let mut expected = lo;
     let mut next_sample_index = lo.div_ceil(SA_STRIDE);
     let expected_sample_end = hi.div_ceil(SA_STRIDE);
@@ -11741,7 +12322,361 @@ fn flat_emit_spool_block(
         out_syms.clear();
     }
     flat_merge_flush_samples(samples_file, samples_start, samp_start_index, &mut samp_out)?;
-    Ok(counts)
+    crate::bounded::note_fd_high_water();
+    Ok(())
+}
+
+/// Rank-block parallel final spool merge.  Rank blocks are aligned to
+/// `SA_STRIDE` so each block owns whole SA sample slots; a sequential-descriptor
+/// pre-pass (one scan per spool, parallel across spools) records exact start
+/// offsets, then a worker pool merges fine-grained rank blocks with exact
+/// global BWT and sample offsets and per-worker counts for exact reduction.
+/// The sequential BWT digest follows completed blocks in rank order in a
+/// background thread (same little-endian u32 symbol stream, same fail-closed
+/// result).  Spool descriptors are opened lazily through a bounded LRU cache,
+/// never `3 * spools` upfront.  Rank-hole/overlap/sample-range/symbol-alphabet
+/// checks are identical to the serial reference; `bwt_hash_buf` is left empty
+/// because this function feeds every symbol to `bwt_hasher` before returning.
+#[allow(clippy::too_many_arguments)]
+fn flat_emit_spools(
+    ctx: &S3Ctx,
+    spools: &[FlatSpoolInfo],
+    bwt_writer: &mut PackedTapeWriter,
+    samples_writer: &mut BlockWriter,
+    counts: &mut [u64],
+    bwt_hasher: &mut Sha256,
+    bwt_hash_buf: &mut Vec<u8>,
+) -> Result<FlatMergeTiming> {
+    let t_all = Instant::now();
+    let n = ctx.n;
+    let sigma = ctx.sigma;
+    let workers = ctx.workers.max(1);
+    let sample_count = n.div_ceil(SA_STRIDE);
+    let target_blocks = workers
+        .saturating_mul(S3_FLAT_MERGE_BLOCKS_PER_WORKER)
+        .min(S3_FLAT_MERGE_MAX_BLOCKS);
+    let blocks = target_blocks.min(sample_count.max(1) as usize).max(1);
+    let mut ranges: Vec<(u64, u64)> = Vec::with_capacity(blocks);
+    for b in 0..blocks {
+        let s0 = (sample_count as u128 * b as u128 / blocks as u128) as u64;
+        let s1 = (sample_count as u128 * (b as u128 + 1) / blocks as u128) as u64;
+        let lo = s0.checked_mul(SA_STRIDE).ok_or_else(|| {
+            anyhow!("TOKEN_SPACE_EXPANSION_ORDER_INVALID: leaf spool extent overflow")
+        })?;
+        let hi = if b + 1 == blocks {
+            n
+        } else {
+            s1.checked_mul(SA_STRIDE).ok_or_else(|| {
+                anyhow!("TOKEN_SPACE_EXPANSION_ORDER_INVALID: leaf spool extent overflow")
+            })?
+        };
+        ranges.push((lo, hi));
+    }
+    let t_scan = Instant::now();
+    let mut block_starts: Vec<Vec<FlatSpoolMergeStart>> =
+        (0..blocks).map(|_| Vec::new()).collect();
+    let mut overflow_end: Option<u64> = None;
+    let mut oob: Option<(u64, u64)> = None;
+    if !spools.is_empty() {
+        let scan_lanes = workers.min(spools.len());
+        let chunk_len = spools.len().div_ceil(scan_lanes).max(1);
+        let jobs: Vec<(usize, usize)> = (0..spools.len())
+            .step_by(chunk_len)
+            .map(|s| (s, (s + chunk_len).min(spools.len())))
+            .collect();
+        let chunk_results: Vec<FlatSpoolMergeScanChunk> =
+            std::thread::scope(|sc| -> Result<Vec<FlatSpoolMergeScanChunk>> {
+                let mut handles = Vec::with_capacity(jobs.len());
+                for &(s, e) in &jobs {
+                    let ranges_ref = &ranges;
+                    let spools_ref = spools;
+                    handles.push(sc.spawn(move || -> Result<FlatSpoolMergeScanChunk> {
+                        let mut block_starts: Vec<Vec<FlatSpoolMergeStart>> =
+                            (0..ranges_ref.len()).map(|_| Vec::new()).collect();
+                        let mut overflow_end: Option<u64> = None;
+                        let mut oob: Option<(u64, u64)> = None;
+                        for si in s..e {
+                            let (oe, ob) = flat_scan_spool_starts(
+                                si,
+                                &spools_ref[si],
+                                n,
+                                ranges_ref,
+                                &mut block_starts,
+                            )?;
+                            if let Some(oe) = oe {
+                                overflow_end =
+                                    Some(overflow_end.map_or(oe, |v: u64| v.max(oe)));
+                            }
+                            if let Some(ob) = ob {
+                                if oob.map_or(true, |(b, _): (u64, u64)| ob.0 < b) {
+                                    oob = Some(ob);
+                                }
+                            }
+                        }
+                        Ok(FlatSpoolMergeScanChunk {
+                            block_starts,
+                            overflow_end,
+                            oob,
+                        })
+                    }));
+                }
+                let mut out = Vec::with_capacity(handles.len());
+                for h in handles {
+                    out.push(h.join().map_err(|_| {
+                        anyhow!(
+                            "TOKEN_SPACE_EXPANSION_ORDER_INVALID: flat spool merge scan worker panicked"
+                        )
+                    })??);
+                }
+                Ok(out)
+            })?;
+        for ch in chunk_results {
+            for (b, mut v) in ch.block_starts.into_iter().enumerate() {
+                block_starts[b].append(&mut v);
+            }
+            if let Some(oe) = ch.overflow_end {
+                overflow_end = Some(overflow_end.map_or(oe, |v: u64| v.max(oe)));
+            }
+            if let Some(ob) = ch.oob {
+                if oob.map_or(true, |(b, _): (u64, u64)| ob.0 < b) {
+                    oob = Some(ob);
+                }
+            }
+        }
+    }
+    let scan_ms = t_scan.elapsed().as_secs_f64() * 1e3;
+    let spool_states: u64 = block_starts.iter().map(|v| v.len() as u64).sum();
+    bwt_writer.preallocate(n)?;
+    samples_writer.flush()?;
+    let samples_start = samples_writer.pos;
+    let bwt_path = bwt_writer.path.clone();
+    let bwt_width = bwt_writer.width as usize;
+    crate::bounded::note_fd_high_water();
+    let cache = SpoolFileCache::new(spools, S3_FLAT_SPOOL_FD_CACHE_MAX);
+    bwt_hash_buf.clear();
+
+    let pool_threads = workers.min(blocks).max(1);
+    let next_block = std::sync::atomic::AtomicUsize::new(0);
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let hash_cancel = std::sync::atomic::AtomicBool::new(false);
+    let ready = std::sync::Mutex::new(vec![false; blocks]);
+    let cv = std::sync::Condvar::new();
+    let block_errors: Vec<std::sync::Mutex<Option<anyhow::Error>>> =
+        (0..blocks).map(|_| std::sync::Mutex::new(None)).collect();
+    let mut counts_blocks: Vec<Vec<u64>> = Vec::new();
+    let mut merge_ms = 0.0f64;
+    let mut hash_tail_ms = 0.0f64;
+    let mut hash_stats = FlatHashStats::default();
+
+    let t_merge = Instant::now();
+    {
+        let bwt_hasher_ref = &mut *bwt_hasher;
+        let cache_ref = &cache;
+        let ranges_ref = &ranges;
+        let starts_ref = &block_starts;
+        let spools_ref = spools;
+        let bwt_path_ref = &bwt_path;
+        let samples_file_ref = &samples_writer.f;
+        let next_ref = &next_block;
+        let cancel_ref = &cancel;
+        let hash_cancel_ref = &hash_cancel;
+        let ready_ref = &ready;
+        let cv_ref = &cv;
+        let errors_ref = &block_errors;
+        let outcome: Result<()> = std::thread::scope(|sc| -> Result<()> {
+            let mut worker_handles = Vec::with_capacity(pool_threads);
+            for _ in 0..pool_threads {
+                worker_handles.push(sc.spawn(move || -> Vec<u64> {
+                    let mut local_counts = vec![0u64; sigma as usize];
+                    loop {
+                        if cancel_ref.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let bi = next_ref.fetch_add(1, Ordering::Relaxed);
+                        if bi >= blocks {
+                            break;
+                        }
+                        let (lo, hi) = ranges_ref[bi];
+                        let res = flat_emit_spool_block(
+                            n,
+                            sigma,
+                            spools_ref,
+                            cache_ref,
+                            &starts_ref[bi],
+                            lo,
+                            hi,
+                            bwt_path_ref,
+                            bwt_width,
+                            samples_file_ref,
+                            samples_start,
+                            &mut local_counts,
+                        );
+                        match res {
+                            Ok(()) => {
+                                let mut r = ready_ref.lock().unwrap();
+                                r[bi] = true;
+                                cv_ref.notify_one();
+                            }
+                            Err(e) => {
+                                *errors_ref[bi].lock().unwrap() = Some(e);
+                                cancel_ref.store(true, Ordering::Relaxed);
+                                hash_cancel_ref.store(true, Ordering::Relaxed);
+                                let _r = ready_ref.lock().unwrap();
+                                cv_ref.notify_all();
+                                break;
+                            }
+                        }
+                    }
+                    local_counts
+                }));
+            }
+            let hash_handle = sc.spawn(move || -> Result<(FlatHashStats, u64)> {
+                let f = File::open(bwt_path_ref)
+                    .with_context(|| format!("open {}", bwt_path_ref.display()))?;
+                let mut buf: Vec<u8> = Vec::new();
+                let mut raw: Vec<u8> =
+                    vec![0u8; ((1usize << 20) / bwt_width).max(1) * bwt_width];
+                let mut next = 0usize;
+                let mut hashed = 0u64;
+                let mut stats = FlatHashStats::default();
+                loop {
+                    {
+                        let mut r = ready_ref.lock().unwrap();
+                        loop {
+                            if hash_cancel_ref.load(Ordering::Relaxed) {
+                                return Ok((stats, hashed));
+                            }
+                            if next >= blocks {
+                                return Ok((stats, hashed));
+                            }
+                            if r[next] {
+                                break;
+                            }
+                            let t_wait = Instant::now();
+                            r = cv_ref.wait(r).unwrap();
+                            stats.wait_ms += t_wait.elapsed().as_secs_f64() * 1e3;
+                        }
+                    }
+                    let (lo, hi) = ranges_ref[next];
+                    let t_hash = Instant::now();
+                    flat_hash_bwt_range(
+                        &f,
+                        bwt_width,
+                        lo,
+                        hi,
+                        bwt_hasher_ref,
+                        &mut buf,
+                        &mut raw,
+                    )?;
+                    stats.hash_ms += t_hash.elapsed().as_secs_f64() * 1e3;
+                    hashed += hi - lo;
+                    next += 1;
+                }
+            });
+            let mut outputs = Vec::with_capacity(pool_threads);
+            for h in worker_handles {
+                outputs.push(h.join().map_err(|_| {
+                    anyhow!("TOKEN_SPACE_EXPANSION_ORDER_INVALID: flat spool merge worker panicked")
+                })?);
+            }
+            merge_ms = t_merge.elapsed().as_secs_f64() * 1e3;
+            let t_merge_done = Instant::now();
+            let mut first_err: Option<anyhow::Error> = None;
+            for m in errors_ref {
+                if let Some(e) = m.lock().unwrap().take() {
+                    first_err = Some(e);
+                    break;
+                }
+            }
+            if let Some(e) = first_err {
+                cancel_ref.store(true, Ordering::Relaxed);
+                hash_cancel_ref.store(true, Ordering::Relaxed);
+                cv_ref.notify_all();
+                let _ = hash_handle.join();
+                return Err(e);
+            }
+            let hres = hash_handle.join().map_err(|_| {
+                anyhow!("TOKEN_SPACE_EXPANSION_ORDER_INVALID: flat spool merge hash worker panicked")
+            })?;
+            hash_tail_ms = t_merge_done.elapsed().as_secs_f64() * 1e3;
+            let (hs, hashed) = hres?;
+            hash_stats = hs;
+            ensure!(
+                hashed == n,
+                "TOKEN_SPACE_EXPANSION_ORDER_INVALID: emitted rank count {hashed} != {n}"
+            );
+            counts_blocks = outputs;
+            Ok(())
+        });
+        outcome?;
+    }
+    if let Some(end) = overflow_end {
+        bail!("TOKEN_SPACE_EXPANSION_ORDER_INVALID: emitted rank count {end} != {n}");
+    }
+    if let Some((base, len)) = oob {
+        if base == n {
+            let end = n.checked_add(len).ok_or_else(|| {
+                anyhow!("TOKEN_SPACE_EXPANSION_ORDER_INVALID: leaf spool extent overflow")
+            })?;
+            bail!("TOKEN_SPACE_EXPANSION_ORDER_INVALID: emitted rank count {end} != {n}");
+        }
+        bail!(
+            "TOKEN_SPACE_EXPANSION_ORDER_INVALID: leaf spool rank hole/overlap at rank {base} (expected {n})"
+        );
+    }
+    for local in counts_blocks {
+        ensure!(
+            local.len() == counts.len(),
+            "TOKEN_SPACE_EXPANSION_ORDER_INVALID: flat spool merge count length mismatch"
+        );
+        for (c, d) in counts.iter_mut().zip(local) {
+            *c += d;
+        }
+    }
+    samples_writer.pos = samples_start
+        .checked_add(sample_count.checked_mul(8).ok_or_else(|| {
+            anyhow!("TOKEN_SPACE_EXPANSION_ORDER_INVALID: emitted rank overflow")
+        })?)
+        .ok_or_else(|| anyhow!("TOKEN_SPACE_EXPANSION_ORDER_INVALID: emitted rank overflow"))?;
+    samples_writer.buf.clear();
+    for info in spools {
+        let _ = fs::remove_file(&info.desc_path);
+        let _ = fs::remove_file(&info.sym_path);
+        let _ = fs::remove_file(&info.samp_path);
+    }
+    let (fd_opens, fd_evictions, fd_peak) = cache.stats();
+    let fd_high_water = crate::bounded::note_fd_high_water();
+    let timing = FlatMergeTiming {
+        blocks: blocks as u64,
+        spools: spools.len() as u64,
+        states: spool_states,
+        scan_ms,
+        merge_ms,
+        digest_ms: hash_stats.hash_ms,
+        hash_tail_ms,
+        wall_ms: t_all.elapsed().as_secs_f64() * 1e3,
+        fd_high_water,
+        fd_cache_opens: fd_opens,
+        fd_cache_evictions: fd_evictions,
+        fd_cache_peak_open: fd_peak,
+    };
+    eprintln!(
+        "TOKEN_SPACE_EXPANSION_MERGE blocks={} spools={} states={} symbols={} scan_ms={:.3} merge_ms={:.3} digest_ms={:.3} hash_tail_ms={:.3} wall_ms={:.3} fd_high_water={} fd_cache_opens={} fd_cache_evictions={} fd_cache_peak_open={}",
+        timing.blocks,
+        timing.spools,
+        timing.states,
+        n,
+        timing.scan_ms,
+        timing.merge_ms,
+        timing.digest_ms,
+        timing.hash_tail_ms,
+        timing.wall_ms,
+        timing.fd_high_water,
+        timing.fd_cache_opens,
+        timing.fd_cache_evictions,
+        timing.fd_cache_peak_open,
+    );
+    Ok(timing)
 }
 
 /// Sequential reference final spool merge (exact rank order, one reader per
@@ -11852,235 +12787,6 @@ fn flat_emit_spools_serial(
         let _ = fs::remove_file(&info.sym_path);
         let _ = fs::remove_file(&info.samp_path);
     }
-    Ok(())
-}
-
-/// Rank-block parallel final spool merge.  Rank blocks are aligned to
-/// `SA_STRIDE` so each block owns whole SA sample slots; a sequential-descriptor
-/// pre-pass (one scan per spool, parallel across spools) records exact start
-/// offsets, then each block merges its intersecting runs at exact global BWT
-/// and sample offsets, returns per-block counts for exact reduction, and the
-/// final BWT digest is computed in a sequential chunked pass over the written
-/// rank-ordered bytes.  Rank-hole/overlap/sample-range/symbol-alphabet checks
-/// are identical to the serial reference; `bwt_hash_buf` is left empty because
-/// this function feeds every symbol to `bwt_hasher` before returning.
-#[allow(clippy::too_many_arguments)]
-fn flat_emit_spools(
-    ctx: &S3Ctx,
-    spools: &[FlatSpoolInfo],
-    bwt_writer: &mut PackedTapeWriter,
-    samples_writer: &mut BlockWriter,
-    counts: &mut [u64],
-    bwt_hasher: &mut Sha256,
-    bwt_hash_buf: &mut Vec<u8>,
-) -> Result<()> {
-    let t_all = Instant::now();
-    let n = ctx.n;
-    let sigma = ctx.sigma;
-    let workers = ctx.workers.max(1);
-    let sample_count = n.div_ceil(SA_STRIDE);
-    let blocks = workers.min(sample_count.max(1) as usize);
-    let mut ranges: Vec<(u64, u64)> = Vec::with_capacity(blocks);
-    for b in 0..blocks {
-        let s0 = (sample_count as u128 * b as u128 / blocks as u128) as u64;
-        let s1 = (sample_count as u128 * (b as u128 + 1) / blocks as u128) as u64;
-        let lo = s0.checked_mul(SA_STRIDE).ok_or_else(|| {
-            anyhow!("TOKEN_SPACE_EXPANSION_ORDER_INVALID: leaf spool extent overflow")
-        })?;
-        let hi = if b + 1 == blocks {
-            n
-        } else {
-            s1.checked_mul(SA_STRIDE).ok_or_else(|| {
-                anyhow!("TOKEN_SPACE_EXPANSION_ORDER_INVALID: leaf spool extent overflow")
-            })?
-        };
-        ranges.push((lo, hi));
-    }
-    let mut desc_files: Vec<Arc<File>> = Vec::with_capacity(spools.len());
-    let mut sym_files: Vec<Arc<File>> = Vec::with_capacity(spools.len());
-    let mut samp_files: Vec<Arc<File>> = Vec::with_capacity(spools.len());
-    for info in spools {
-        desc_files.push(Arc::new(
-            File::open(&info.desc_path)
-                .with_context(|| format!("open {}", info.desc_path.display()))?,
-        ));
-        sym_files.push(Arc::new(
-            File::open(&info.sym_path)
-                .with_context(|| format!("open {}", info.sym_path.display()))?,
-        ));
-        samp_files.push(Arc::new(
-            File::open(&info.samp_path)
-                .with_context(|| format!("open {}", info.samp_path.display()))?,
-        ));
-    }
-    let t_scan = Instant::now();
-    let mut block_starts: Vec<Vec<FlatSpoolMergeStart>> =
-        (0..blocks).map(|_| Vec::new()).collect();
-    let mut overflow_end: Option<u64> = None;
-    let mut oob: Option<(u64, u64)> = None;
-    if !spools.is_empty() {
-        let scan_lanes = workers.min(spools.len());
-        let chunk_len = spools.len().div_ceil(scan_lanes).max(1);
-        let jobs: Vec<(usize, usize)> = (0..spools.len())
-            .step_by(chunk_len)
-            .map(|s| (s, (s + chunk_len).min(spools.len())))
-            .collect();
-        let chunk_results: Vec<FlatSpoolMergeScanChunk> =
-            std::thread::scope(|sc| -> Result<Vec<FlatSpoolMergeScanChunk>> {
-                let mut handles = Vec::with_capacity(jobs.len());
-                for &(s, e) in &jobs {
-                    let ranges_ref = &ranges;
-                    let spools_ref = spools;
-                    handles.push(sc.spawn(move || -> Result<FlatSpoolMergeScanChunk> {
-                        let mut block_starts: Vec<Vec<FlatSpoolMergeStart>> = (0..ranges_ref.len())
-                            .map(|_| Vec::new())
-                            .collect();
-                        let mut overflow_end: Option<u64> = None;
-                        let mut oob: Option<(u64, u64)> = None;
-                        for si in s..e {
-                            let (oe, ob) = flat_scan_spool_starts(
-                                si,
-                                &spools_ref[si],
-                                n,
-                                ranges_ref,
-                                &mut block_starts,
-                            )?;
-                            if let Some(oe) = oe {
-                                overflow_end =
-                                    Some(overflow_end.map_or(oe, |v: u64| v.max(oe)));
-                            }
-                            if let Some(ob) = ob {
-                                if oob.map_or(true, |(b, _): (u64, u64)| ob.0 < b) {
-                                    oob = Some(ob);
-                                }
-                            }
-                        }
-                        Ok(FlatSpoolMergeScanChunk {
-                            block_starts,
-                            overflow_end,
-                            oob,
-                        })
-                    }));
-                }
-                let mut out = Vec::with_capacity(handles.len());
-                for h in handles {
-                    out.push(h.join().map_err(|_| {
-                        anyhow!(
-                            "TOKEN_SPACE_EXPANSION_ORDER_INVALID: flat spool merge scan worker panicked"
-                        )
-                    })??);
-                }
-                Ok(out)
-            })?;
-        for ch in chunk_results {
-            for (b, mut v) in ch.block_starts.into_iter().enumerate() {
-                block_starts[b].append(&mut v);
-            }
-            if let Some(oe) = ch.overflow_end {
-                overflow_end = Some(overflow_end.map_or(oe, |v: u64| v.max(oe)));
-            }
-            if let Some(ob) = ch.oob {
-                if oob.map_or(true, |(b, _): (u64, u64)| ob.0 < b) {
-                    oob = Some(ob);
-                }
-            }
-        }
-    }
-    let scan_ms = t_scan.elapsed().as_secs_f64() * 1e3;
-    let spool_states: u64 = block_starts.iter().map(|v| v.len() as u64).sum();
-    bwt_writer.preallocate(n)?;
-    samples_writer.flush()?;
-    let samples_start = samples_writer.pos;
-    let bwt_path = bwt_writer.path.clone();
-    let bwt_width = bwt_writer.width as usize;
-    let t_merge = Instant::now();
-    let block_results: Vec<Vec<u64>> = {
-        let samples_file = &samples_writer.f;
-        std::thread::scope(|sc| -> Result<Vec<Vec<u64>>> {
-            let mut handles = Vec::with_capacity(blocks);
-            for (b, &(lo, hi)) in ranges.iter().enumerate() {
-                let starts = &block_starts[b];
-                let spools_ref = spools;
-                let desc_ref = &desc_files;
-                let sym_ref = &sym_files;
-                let samp_ref = &samp_files;
-                let bwt_path_ref = &bwt_path;
-                handles.push(sc.spawn(move || {
-                    flat_emit_spool_block(
-                        n,
-                        sigma,
-                        spools_ref,
-                        desc_ref,
-                        sym_ref,
-                        samp_ref,
-                        starts,
-                        lo,
-                        hi,
-                        bwt_path_ref,
-                        bwt_width,
-                        samples_file,
-                        samples_start,
-                    )
-                }));
-            }
-            let mut out = Vec::with_capacity(handles.len());
-            for h in handles {
-                out.push(h.join().map_err(|_| {
-                    anyhow!("TOKEN_SPACE_EXPANSION_ORDER_INVALID: flat spool merge worker panicked")
-                })??);
-            }
-            Ok(out)
-        })?
-    };
-    let merge_ms = t_merge.elapsed().as_secs_f64() * 1e3;
-    if let Some(end) = overflow_end {
-        bail!("TOKEN_SPACE_EXPANSION_ORDER_INVALID: emitted rank count {end} != {n}");
-    }
-    if let Some((base, len)) = oob {
-        if base == n {
-            let end = n.checked_add(len).ok_or_else(|| {
-                anyhow!("TOKEN_SPACE_EXPANSION_ORDER_INVALID: leaf spool extent overflow")
-            })?;
-            bail!("TOKEN_SPACE_EXPANSION_ORDER_INVALID: emitted rank count {end} != {n}");
-        }
-        bail!(
-            "TOKEN_SPACE_EXPANSION_ORDER_INVALID: leaf spool rank hole/overlap at rank {base} (expected {n})"
-        );
-    }
-    for local in block_results {
-        ensure!(
-            local.len() == counts.len(),
-            "TOKEN_SPACE_EXPANSION_ORDER_INVALID: flat spool merge count length mismatch"
-        );
-        for (c, d) in counts.iter_mut().zip(local) {
-            *c += d;
-        }
-    }
-    let t_digest = Instant::now();
-    flat_hash_bwt_file(&bwt_path, bwt_width, n, bwt_hasher, bwt_hash_buf)?;
-    let digest_ms = t_digest.elapsed().as_secs_f64() * 1e3;
-    samples_writer.pos = samples_start
-        .checked_add(sample_count.checked_mul(8).ok_or_else(|| {
-            anyhow!("TOKEN_SPACE_EXPANSION_ORDER_INVALID: emitted rank overflow")
-        })?)
-        .ok_or_else(|| anyhow!("TOKEN_SPACE_EXPANSION_ORDER_INVALID: emitted rank overflow"))?;
-    samples_writer.buf.clear();
-    for info in spools {
-        let _ = fs::remove_file(&info.desc_path);
-        let _ = fs::remove_file(&info.sym_path);
-        let _ = fs::remove_file(&info.samp_path);
-    }
-    eprintln!(
-        "TOKEN_SPACE_EXPANSION_MERGE blocks={} spools={} states={} symbols={} scan_ms={:.3} merge_ms={:.3} digest_ms={:.3} wall_ms={:.3}",
-        blocks,
-        spools.len(),
-        spool_states,
-        n,
-        scan_ms,
-        merge_ms,
-        digest_ms,
-        t_all.elapsed().as_secs_f64() * 1e3,
-    );
     Ok(())
 }
 
@@ -12700,7 +13406,7 @@ fn flat_expand_and_emit(
     bwt_hasher: &mut Sha256,
     bwt_hash_buf: &mut Vec<u8>,
     mut sink: Option<&mut dyn OrderedRecordSink>,
-) -> Result<()> {
+) -> Result<S3PhaseSummary> {
     let mut eng = FlatEngineState::new(ctx, opts)?;
     while let Some(kind) = eng.queue.pop_front() {
         eng.process_layer(&kind)?;
@@ -12721,7 +13427,7 @@ fn flat_expand_and_emit(
     // (`flat_check_layer_accounting`), every leaf sort verifies strict
     // position order, and the final rank spool merge requires exact `[0,n)`
     // coverage.  No global n-bit permutation bitmap is allocated or charged.
-    if let Some(sink) = sink.as_deref_mut() {
+    let merge_timing = if let Some(sink) = sink.as_deref_mut() {
         flat_emit_spools_with_sink(
             ctx,
             &eng.spools,
@@ -12731,7 +13437,8 @@ fn flat_expand_and_emit(
             bwt_hasher,
             bwt_hash_buf,
             sink,
-        )
+        )?;
+        FlatMergeTiming::default()
     } else {
         ensure!(
             ctx.projection.is_minimal(),
@@ -12745,8 +13452,20 @@ fn flat_expand_and_emit(
             counts,
             bwt_hasher,
             bwt_hash_buf,
-        )
-    }
+        )?
+    };
+    eng.phase.merge_blocks = merge_timing.blocks;
+    eng.phase.merge_spools = merge_timing.spools;
+    eng.phase.merge_states = merge_timing.states;
+    eng.phase.merge_scan_ms = merge_timing.scan_ms;
+    eng.phase.merge_ms = merge_timing.merge_ms;
+    eng.phase.merge_digest_ms = merge_timing.digest_ms;
+    eng.phase.merge_hash_tail_ms = merge_timing.hash_tail_ms;
+    eng.phase.merge_wall_ms = merge_timing.wall_ms;
+    eng.phase.fd_high_water = merge_timing
+        .fd_high_water
+        .max(crate::bounded::fd_high_water());
+    Ok(eng.phase)
 }
 
 /// Streaming S3: layer-synchronous p-ordered MSD expansion + sequential
@@ -12945,6 +13664,7 @@ fn expand_streaming_impl_with_opts_projection(
         raw_q_resident_bytes,
         profile.name
     );
+    let t_inverse_succ = Instant::now();
     // Inverse is a permutation of 1..=m (END rank 0 is unused for phrases).
     // Materialize the single sequential u64 `succ` array (succ[occ] =
     // inv.rank(occ+1), terminal 0) so S3 has no random inverse mapping and
@@ -12972,12 +13692,16 @@ fn expand_streaming_impl_with_opts_projection(
         }
     }
     drop(inv);
+    let inverse_succ_ms = t_inverse_succ.elapsed().as_secs_f64() * 1e3;
+    let t_occ_index = Instant::now();
     let s3dir = scratch.join("s3");
     fs::create_dir_all(&s3dir)?;
     let (occ, owned_distinct) = OccIndex::build(n, &ids, &ty)?;
     let terminal_occ = m - 1;
     drop(ids);
     drop(ty);
+    let occ_index_ms = t_occ_index.elapsed().as_secs_f64() * 1e3;
+    let t_setup = Instant::now();
     // S3-LAYERFLAT prelude ordering: once `occ_start` and `succ` are resident
     // the PFP L1 columns (`parse.u64`, `typemeta`, lifted `inverse`) are
     // derived scratch that no later S3/S4/S5 stage reads.  Delete only those
@@ -13053,8 +13777,20 @@ fn expand_streaming_impl_with_opts_projection(
         terminal_code,
         lcp_calls: AtomicU64::new(0),
         lcp_bytes: AtomicU64::new(0),
+        leaf_sort_ns: AtomicU64::new(0),
+        leaf_groups: AtomicU64::new(0),
     };
-    flat_expand_and_emit(
+    let setup_ms = t_setup.elapsed().as_secs_f64() * 1e3;
+    let prelude_ms = t0.elapsed().as_secs_f64() * 1e3;
+    let prelude_fd_high_water = crate::bounded::note_fd_high_water();
+    eprintln!(
+        "TOKEN_SPACE_EXPANSION_PRELUDE prelude_ms={:.3} inverse_succ_ms={:.3} occ_index_ms={:.3} setup_ms={:.3} n={n} m={m} k={k} fd_high_water={prelude_fd_high_water}",
+        prelude_ms,
+        inverse_succ_ms,
+        occ_index_ms,
+        setup_ms,
+    );
+    let s3_summary = flat_expand_and_emit(
         &ctx,
         opts,
         &mut bwt_writer,
@@ -13109,6 +13845,15 @@ fn expand_streaming_impl_with_opts_projection(
         s4_lf_ms: 0.0,
         lcp_calls,
         lcp_bytes,
+        s3_prelude_ms: prelude_ms,
+        s3_inverse_succ_ms: inverse_succ_ms,
+        s3_occ_index_ms: occ_index_ms,
+        s3_setup_ms: setup_ms,
+        s3: s3_summary,
+        s4_wavelet_validate_ms: 0.0,
+        s4_verify_ms: 0.0,
+        s4_member_hash_ms: 0.0,
+        fd_high_water: crate::bounded::fd_high_water(),
     };
     Ok(StreamedOrder { bwt, samples, counts, bwt_sha256, stats })
 }
@@ -13314,13 +14059,37 @@ pub struct GlobalIndexBuild {
     pub range_count: u64,
     pub wavelet_chunks_total: u64,
     pub bwt_sha256: [u8; 32],
+    /// Exact member digests computed from the finished wavelet/samples scratch
+    /// files (pack re-verifies the streamed bytes against these digests).
+    pub wavelet_sha256: [u8; 32],
+    pub samples_sha256: [u8; 32],
 }
 
-/// Wall milliseconds of the two S4 self-check sub-phases.
+/// Wall milliseconds of the S4 self-check sub-phases.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct S4Timings {
     pub wavelet_ms: f64,
+    pub wavelet_validate_ms: f64,
     pub decode_ms: f64,
+    pub verify_ms: f64,
+    pub member_hash_ms: f64,
+}
+
+/// Bounded sequential `sha256` over a file, returning `(bytes, digest)`.
+fn sha256_file_bounded(path: &Path) -> Result<(u64, [u8; 32])> {
+    let mut f = File::open(path).with_context(|| format!("open {}", path.display()))?;
+    let mut h = Sha256::new();
+    let mut buf = vec![0u8; 1 << 20];
+    let mut total = 0u64;
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+        total += n as u64;
+    }
+    Ok((total, h.finalize().into()))
 }
 
 /// Build one global reversed-cyclic BWT/wavelet/FM/C/SA index over `Q` from the
@@ -13401,19 +14170,60 @@ fn finish_global_index_with_profile(
         }
     }
     let wavelet_path = s4dir.join("wavelet.bin");
-    let t_wavelet = Instant::now();
-    let (wavelet, carry_digests, wavelet_chunks_total) =
+    let (wavelet, carry_digests, wavelet_chunks_total, wb_timings) =
         build_wavelet_streaming(bwt, alphabet, &ranges, &s4dir, &wavelet_path, &c_table, workers)?;
-    let wavelet_ms = t_wavelet.elapsed().as_secs_f64() * 1e3;
-    // Streaming single-cycle LF-walk self-check over the wavelet member: decode
-    // the wavelet back to BWT, convert the decoded BWT to the packed LF extent
-    // in place, then walk the one LF cycle and compare the reconstructed
-    // reverse sequence digest with the stored Q digest.
     // Streaming BWT/wavelet round-trip self-check: decode the wavelet back to
     // the packed BWT and verify the decoded BWT digest, symbol range/
     // frequency and TERM C-table policy against the S3 BWT certificate.
-    let t_decode = Instant::now();
-    let decoded_bwt = inverse_wavelet_decode_to_bwt(&wavelet, &c_table, &s4dir, workers)?;
+    // The member file digests are computed in background threads during the
+    // decode/verify passes; pack still re-verifies every streamed byte against
+    // these exact digests (fail-closed).
+    let wavelet_path_bg = wavelet.path.clone();
+    let samples_path_bg = samples.path.clone();
+    let wavelet_bytes_expected = wavelet.bytes;
+    let samples_bytes_expected = samples.bytes;
+    let mut decode_ms = 0.0f64;
+    let mut member_hash_ms = 0.0f64;
+    let (decoded_bwt, wave_hash_res, samp_hash_res) = std::thread::scope(
+        |sc| -> Result<(
+            PathBuf,
+            Result<(u64, [u8; 32])>,
+            Result<(u64, [u8; 32])>,
+        )> {
+            let wh = sc.spawn(move || {
+                let t = Instant::now();
+                (sha256_file_bounded(&wavelet_path_bg), t.elapsed().as_secs_f64() * 1e3)
+            });
+            let sh = sc.spawn(move || {
+                let t = Instant::now();
+                (sha256_file_bounded(&samples_path_bg), t.elapsed().as_secs_f64() * 1e3)
+            });
+            let t_decode = Instant::now();
+            let decoded = inverse_wavelet_decode_to_bwt(&wavelet, &c_table, &s4dir, workers)?;
+            decode_ms = t_decode.elapsed().as_secs_f64() * 1e3;
+            let (wr, wms) = wh
+                .join()
+                .map_err(|_| anyhow!("TOKEN_INDEX_WAVELET_INVALID: wavelet member hash worker panicked"))?;
+            let (sr, sms) = sh
+                .join()
+                .map_err(|_| anyhow!("TOKEN_INDEX_SA_SAMPLE_OUT_OF_RANGE: samples member hash worker panicked"))?;
+            member_hash_ms = wms.max(sms);
+            Ok((decoded, wr, sr))
+        },
+    )?;
+    let (wavelet_file_bytes, wavelet_sha) = wave_hash_res?;
+    ensure!(
+        wavelet_file_bytes == wavelet_bytes_expected,
+        "{}: wavelet member file extent mismatch",
+        crate::xstk3::R_WAVELET
+    );
+    let (samples_file_bytes, samples_sha) = samp_hash_res?;
+    ensure!(
+        samples_file_bytes == samples_bytes_expected,
+        "{}: SA samples member file extent mismatch",
+        crate::xstk3::R_SA_SAMPLE
+    );
+    let t_verify = Instant::now();
     verify_decoded_bwt_streaming(
         &decoded_bwt,
         n,
@@ -13423,10 +14233,13 @@ fn finish_global_index_with_profile(
         tape.doc_count,
         &bwt_sha256,
     )?;
-    let decode_ms = t_decode.elapsed().as_secs_f64() * 1e3;
+    let verify_ms = t_verify.elapsed().as_secs_f64() * 1e3;
     let timings = S4Timings {
-        wavelet_ms,
+        wavelet_ms: wb_timings.build_ms,
+        wavelet_validate_ms: wb_timings.validate_ms,
         decode_ms,
+        verify_ms,
+        member_hash_ms,
     };
     let _ = fs::remove_file(&decoded_bwt);
     let _ = fs::remove_file(s4dir.join("bwt_pp_a.pak"));
@@ -13456,6 +14269,8 @@ fn finish_global_index_with_profile(
             range_count,
             wavelet_chunks_total,
             bwt_sha256,
+            wavelet_sha256: wavelet_sha,
+            samples_sha256: samples_sha,
         },
         timings,
     ))
@@ -13543,6 +14358,10 @@ pub fn build_generic_global_index_with_profile(
     let mut stats = order.stats;
     stats.s4_wavelet_ms = timings.wavelet_ms;
     stats.s4_decode_ms = timings.decode_ms;
+    stats.s4_wavelet_validate_ms = timings.wavelet_validate_ms;
+    stats.s4_verify_ms = timings.verify_ms;
+    stats.s4_member_hash_ms = timings.member_hash_ms;
+    stats.fd_high_water = stats.fd_high_water.max(crate::bounded::fd_high_water());
     Ok((build, stats))
 }
 
@@ -13939,6 +14758,8 @@ mod tests {
             terminal_code: TOKEN_ALPHABET.term_id,
             lcp_calls: AtomicU64::new(0),
             lcp_bytes: AtomicU64::new(0),
+            leaf_sort_ns: AtomicU64::new(0),
+            leaf_groups: AtomicU64::new(0),
         }
     }
 
@@ -15601,6 +16422,92 @@ mod tests {
         assert!(e.contains("rank hole/overlap"), "{e}");
     }
 
+    #[test]
+    fn parallel_q_ids_write_matches_sequential_exact_across_workers() {
+        let dir = tempfile::tempdir().unwrap();
+        let n = 1_000_003u64;
+        let s_path = dir.path().join("S.pak");
+        let sigma = u64::from(TOKEN_VIRTUAL_END_ALPHABET.sigma);
+        let width = packed_symbol_width(TOKEN_VIRTUAL_END_ALPHABET.word_bits);
+        let mut w = PackedTape::create(&s_path, sigma, width, n).unwrap();
+        for i in 0..n - 1 {
+            w.push(((i * 37 + 11) % u64::from(TOKEN_VIRTUAL_END_ALPHABET.content_max) + 1) as u32)
+                .unwrap();
+        }
+        w.push(TOKEN_VIRTUAL_END_ALPHABET.term_id).unwrap();
+        let tape = w.finish().unwrap();
+        let seq_path = dir.path().join("q_seq.ids");
+        write_q_ids_from_packed_with_term_workers(
+            &seq_path,
+            &tape,
+            sigma,
+            TOKEN_VIRTUAL_END_ALPHABET.term_id,
+            1,
+        )
+        .unwrap();
+        let seq_bytes = fs::read(&seq_path).unwrap();
+        for workers in [2usize, 3, 8, 32] {
+            let p = dir.path().join(format!("q_{workers}.ids"));
+            write_q_ids_from_packed_with_term_workers(
+                &p,
+                &tape,
+                sigma,
+                TOKEN_VIRTUAL_END_ALPHABET.term_id,
+                workers,
+            )
+            .unwrap();
+            assert_eq!(
+                fs::read(&p).unwrap(),
+                seq_bytes,
+                "parallel Q.ids differs at workers={workers}"
+            );
+        }
+        // Exact first/last output symbols: Q = reverse(S[0..n-1]) ++ [END].
+        let wq = col_width_for(sigma.saturating_sub(1)) as usize;
+        let mut first = 0u32;
+        for j in 0..wq {
+            first |= u32::from(seq_bytes[COL_HEADER as usize + j]) << (8 * j);
+        }
+        let mut last = 0u32;
+        for j in 0..wq {
+            last |= u32::from(seq_bytes[COL_HEADER as usize + (n as usize - 1) * wq + j]) << (8 * j);
+        }
+        let expect_first = ((n - 2) * 37 + 11) % u64::from(TOKEN_VIRTUAL_END_ALPHABET.content_max) + 1;
+        assert_eq!(u64::from(first), expect_first);
+        assert_eq!(last, TOKEN_VIRTUAL_END_ALPHABET.term_id);
+    }
+
+    #[test]
+    fn flat_parallel_spool_merge_lazy_fd_cache_many_spools_exact() {
+        // 300 spools (~900 cache keys) force lazy FD cache evictions while the
+        // rank blocks and the pipelined BWT hash cover the full [0,n) extent.
+        let n = 1500u64;
+        let runs: Vec<Vec<(u64, u64)>> = (0..300u64).map(|i| vec![(i * 5, 5)]).collect();
+        let dir = tempfile::tempdir().unwrap();
+        let (sb, ss, sc, sd, _) = run_merge_test_arm(dir.path(), n, &runs, 1, false);
+        let mut exp_payload = Vec::new();
+        let mut exp_counts = vec![0u64; TOKEN_ALPHABET.sigma as usize];
+        let mut exp_hash_bytes = Vec::new();
+        for r in 0..n {
+            let sym = flat_merge_test_sym(r, TOKEN_ALPHABET.sigma);
+            exp_payload.extend_from_slice(&sym.to_le_bytes()[..3]);
+            exp_counts[sym as usize] += 1;
+            exp_hash_bytes.extend_from_slice(&sym.to_le_bytes());
+        }
+        let exp_digest: [u8; 32] = Sha256::digest(&exp_hash_bytes).into();
+        assert_eq!(&sb[PACKED_HEADER_BYTES as usize..], &exp_payload[..]);
+        for workers in [4usize, 8, 16] {
+            let d = tempfile::tempdir().unwrap();
+            let (pb, ps, pc, pd, hash_empty) =
+                run_merge_test_arm(d.path(), n, &runs, workers, true);
+            assert_eq!(pb, sb, "bwt bytes differ workers={workers}");
+            assert_eq!(ps, ss, "samples differ workers={workers}");
+            assert_eq!(pc, exp_counts);
+            assert_eq!(pd, exp_digest);
+            assert!(hash_empty);
+        }
+    }
+
     fn flat_merge_test_sym(r: u64, sigma: u32) -> u32 {
         ((r.wrapping_mul(104_729).wrapping_add(65_521)) % u64::from(sigma)) as u32
     }
@@ -15737,7 +16644,7 @@ mod tests {
         let mut counts = vec![0u64; TOKEN_ALPHABET.sigma as usize];
         let mut hasher = Sha256::new();
         let mut hash_buf = Vec::new();
-        let res = if parallel {
+        let res: Result<()> = if parallel {
             flat_emit_spools(
                 &ctx,
                 &spools,
@@ -15747,6 +16654,7 @@ mod tests {
                 &mut hasher,
                 &mut hash_buf,
             )
+            .map(|_| ())
         } else {
             flat_emit_spools_serial(
                 &ctx,
@@ -16138,6 +17046,8 @@ mod tests {
             terminal_code: TOKEN_ALPHABET.term_id,
             lcp_calls: AtomicU64::new(0),
             lcp_bytes: AtomicU64::new(0),
+            leaf_sort_ns: AtomicU64::new(0),
+            leaf_groups: AtomicU64::new(0),
         };
         let pos = [0u64, 30u64];
         let succ_key = [0u64, 0u64];
@@ -16175,6 +17085,8 @@ mod tests {
             terminal_code: TOKEN_ALPHABET.term_id,
             lcp_calls: AtomicU64::new(0),
             lcp_bytes: AtomicU64::new(0),
+            leaf_sort_ns: AtomicU64::new(0),
+            leaf_groups: AtomicU64::new(0),
         };
         assert_eq!(view.cmp_slots(0, 1, 0, &ctx_eq).unwrap(), std::cmp::Ordering::Greater);
     }

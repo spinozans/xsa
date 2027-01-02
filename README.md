@@ -124,10 +124,10 @@ full ladder, resource policy and caveats):
 
 | scale | token XSTK3 build | exact logical pin checked |
 |---|---:|---|
-| 100 MB | 19.44 s | `06529f02…` |
-| 1 GB | 121.0 s | `19674e31…` |
-| 10 GB | 1,274.4 s | `2238fa53…` |
-| 100 GB | 16,182 s | `8d2860f4…` (validation completed at the extraction) |
+| 100 MB | 15.81 s | `06529f02…` |
+| 1 GB | 90.24 s | `19674e31…` |
+| 10 GB | 1,221.2 s | `2238fa53…` |
+| 100 GB | 16,182 s | `8d2860f4…` (pre-W22 validation completed at the extraction) |
 
 The 1 GB and 10 GB pin checks ran to completion **before and independently
 of** the 100 GB validation, which has now completed: exact logical pin

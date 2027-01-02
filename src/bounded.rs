@@ -24,6 +24,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 // ------------------------------------------------ declared bounded projections
 
@@ -874,6 +875,23 @@ impl PackedTape {
         Ok(())
     }
 
+    /// Read raw packed-symbol bytes `[start, start+count)` into `out` (bounded
+    /// block read; shared `pread` safe across threads on one tape).
+    pub fn read_raw_into(&self, start: u64, count: u64, out: &mut Vec<u8>) -> Result<()> {
+        out.clear();
+        let end = (start.saturating_add(count)).min(self.n);
+        if end <= start {
+            return Ok(());
+        }
+        let bytes = (end - start) as usize * self.width as usize;
+        out.resize(bytes, 0);
+        read_exact_at(
+            &self.file,
+            PACKED_HEADER_BYTES + start * u64::from(self.width),
+            out,
+        )
+    }
+
     /// Read `count` symbols starting at `start` (bounded block read).
     pub fn read_block(&self, start: u64, count: u64, out: &mut Vec<u32>) -> Result<()> {
         out.clear();
@@ -1203,6 +1221,30 @@ impl DocsSpool {
         ensure!(v > 0, "TOKEN_INDEX_GLOBAL_TABLE_INVALID: empty docs spool");
         Ok(h.finalize().into())
     }
+}
+
+/// Execution-only observation of currently open file descriptors.  Sampling
+/// `/proc/self/fd` is telemetry only (it opens one descriptor to read the
+/// directory); it never changes output bytes, ordering or logical digests.
+pub fn open_fd_count() -> u64 {
+    std::fs::read_dir("/proc/self/fd")
+        .map(|it| it.count() as u64)
+        .unwrap_or(0)
+}
+
+static FD_HIGH_WATER: AtomicU64 = AtomicU64::new(0);
+
+/// Sample the process open-descriptor count and update the high-water mark.
+/// Returns the sampled count.
+pub fn note_fd_high_water() -> u64 {
+    let count = open_fd_count();
+    FD_HIGH_WATER.fetch_max(count, Ordering::Relaxed);
+    count
+}
+
+/// Process-wide observed open-descriptor high-water mark.
+pub fn fd_high_water() -> u64 {
+    FD_HIGH_WATER.load(Ordering::Relaxed)
 }
 
 /// Stream `sha256` over a file with bounded blocks.
@@ -1683,6 +1725,13 @@ mod tests {
         assert_eq!(g100.lanes, 16);
         assert!(g100.declared_credit_bytes <= S1_RSS_CREDIT);
         assert!(g100.in_flight_doc_budget_bytes >= g100.max_doc_bytes);
+        // A request above the bounded lane dial caps at S1_MAX_LANES (32) while
+        // the exact largest-document transient still fits the 16 GiB credit.
+        let g100_64 = plan_s1_parallel(47_678_952, 99_983_934_160, 64).unwrap();
+        assert_eq!(g100_64.lanes, 32);
+        assert_eq!(g100_64.requested_lanes, 64);
+        assert!(g100_64.declared_credit_bytes <= 16 * 1024 * 1024 * 1024);
+        assert!(g100_64.in_flight_doc_budget_bytes >= g100_64.max_doc_bytes);
         // A3-shaped corpus: the window never exceeds the whole corpus bytes.
         let a3 = plan_s1_parallel(20_089, 3_954_243, 8).unwrap();
         assert_eq!(a3.lanes, 8);
