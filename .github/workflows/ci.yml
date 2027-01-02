@@ -1,0 +1,31 @@
+# Linux x86_64 build/test gate for the only supported build host (see
+# BUILDING.md): release build plus the cargo test baseline, from a clean
+# checkout with the documented native prerequisites installed.
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  build-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install stable Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+
+      - name: Install native build prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y g++ cmake make patch zlib1g-dev libssl-dev python3
+
+      - name: Build (release, locked)
+        run: cargo build --release --locked
+
+      - name: Test (release, locked)
+        run: cargo test --release --locked --bin xsa

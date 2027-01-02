@@ -69,11 +69,14 @@ libraries, and Python >= 3.12 (needed to compile in a checkout, not to run).
 Cross builds, non-Linux hosts and non-x86_64 targets are rejected explicitly.
 
 ```sh
+cargo install --git https://github.com/spinozans/xsa xsa --locked  # from GitHub
 cargo install --path . --offline --locked       # from a checkout
 xsa --version                                    # build, source and bundle identity
 ```
 
-The crate is not published on crates.io, and `cargo package`/`publish`
+The `--git` form must name the `xsa` package: the repository workspace
+carries a second binary, `agc2flat`, so cargo refuses to pick a package by
+itself. The crate is not published on crates.io, and `cargo package`/`publish`
 cannot carry its private dependencies under cargo's packaging model (see
 [BUILDING.md](BUILDING.md)). The supported source distribution is a clone of
 this repository or its `git archive` source tarball — both fully

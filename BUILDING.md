@@ -26,11 +26,15 @@ cargo build --release --locked
 or install a self-contained `xsa` executable:
 
 ```sh
-cargo install --path . --offline --locked
+cargo install --path . --offline --locked       # from a checkout
+cargo install --git https://github.com/spinozans/xsa xsa --locked  # from GitHub
 ```
 
 `--offline` needs a populated Cargo cache; otherwise normal registry
-resolution is used. The crate is **not published on crates.io**.
+resolution is used. The crate is **not published on crates.io**. The
+`--git` form names the `xsa` package because the repository workspace
+carries a second binary, `agc2flat`; with two binary packages cargo
+refuses to pick one by itself.
 
 **`cargo package`/`cargo publish` cannot carry this crate.** Cargo's
 packaging model rewrites every path or git dependency to a registry
